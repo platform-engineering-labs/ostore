@@ -72,8 +72,9 @@ value:
   it as the object's `Content-Type`, and whatever serves the bucket answers with it. It is
   given as it is, and is not checked.
 - **A store says the media type of an object as it has it.** There is none where there is no
-  object, and none where the store keeps none. A bucket has one of its own for an object that
-  was written with none, such as `binary/octet-stream`, and answers that.
+  object, and none where the store keeps none. For an object that was written with none, S3
+  and Blob Storage have one of their own, such as `binary/octet-stream`, and answer that:
+  Cloud Storage has none.
 - **A directory keeps no media type.** A file has none, and nothing is written beside it to
   say one: every object in a directory has none. Memory keeps the one an object was written
   with.

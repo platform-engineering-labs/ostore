@@ -219,9 +219,9 @@ fn a_store_in_a_bucket() {
         Wrote::Conflict
     );
     store.write(&k("a/three"), &file("4", b""), &none).unwrap();
-    // Cloud Storage has a media type of its own for an object that was
-    // written with none
-    assert!(store.media_type(&k("a/three")).unwrap().is_some());
+    // Cloud Storage has no media type for an object that was written with
+    // none: S3 and Blob Storage have one of their own
+    assert_eq!(store.media_type(&k("a/three")).unwrap(), None);
 
     // an object from an offset to its end
     let from = |key: &str, offset: u64| {
