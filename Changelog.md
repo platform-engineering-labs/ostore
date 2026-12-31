@@ -22,7 +22,13 @@ the version is 0.x, a minor release may change the API.
 - **Over HTTPS, a key is written as the path of a URL:** `%`, `?`, `#`, a space, `+` and what
   else is not safe in a part of a path are percent-encoded, so that a key asks for the object
   under it and no other. `:` and `@` are sent as they are.
+- **An object that is named as a folder** has a key that ends in `/`, which is made with
+  `ObjectKey::folder` and not with `ObjectKey::new`: `v2/`, which answers a request for `/v2/`
+  where a bucket is served. A bucket and memory hold it as any other object, and a listing has
+  it. A directory cannot: there is none to read, and writing one is the new error
+  `unsupported`. A listing of a bucket now has the objects whose keys end in `/`, which it
+  passed over before.
 - **`open` and `open_source`** make the store a URL names: `s3://`, `gs://`, `az://`,
   `https://` to read, `file://` or a path.
-- **Errors** have codes: `invalid-store`, `invalid-key`, `access-denied`, `no-credentials` and
-  `io`.
+- **Errors** have codes: `invalid-store`, `invalid-key`, `access-denied`, `no-credentials`,
+  `unsupported` and `io`.

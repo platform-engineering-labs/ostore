@@ -645,7 +645,7 @@ impl Store for AzureStore {
                     .name
                     .as_deref()
                     .and_then(|name| name.strip_prefix(&self.prefix))
-                    .and_then(|key| ObjectKey::new(key).ok())
+                    .and_then(|key| key.parse::<ObjectKey>().ok())
                 else {
                     continue;
                 };

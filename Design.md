@@ -30,6 +30,20 @@ version or its digest in it, is read and written plainly.
   parts with `/` between them, none of them empty, `.` or `..`, and with no `\` and no NUL. No
   store checks a key again, and a directory, memory, a web server and a bucket take the same
   keys. What is not a key is `invalid-key`.
+- **An object that is named as a folder** has a key that ends in `/`: a key, as above, and one
+  `/` after it. `v2/` is one, and `a/b/`; `/` is not, and `a//` is not. It is what answers a
+  request for a path that ends in `/`, where a bucket is served over HTTPS.
+  - It is made by a way of its own, and not by the one that makes a key: text that ends in `/`
+    is `invalid-key` there, so that such a key is never made by mistake. Text that does not end
+    in one `/` after a key is `invalid-key` here.
+  - A key is written as its text, and text that is read as a key is read as it is written:
+    what ends in `/` as the key of an object that is named as a folder, and anything else as a
+    key that is not.
+  - A bucket and memory hold such an object as they hold any other: it is read, written, plainly
+    and on a condition, copied to and from, and deleted, and a listing has it under its key as
+    it is. It is not the object whose key has no `/` at its end, and both may be there.
+  - Its prefix is the same text: what lists the object, and what is under it.
+  - A directory cannot hold one: see In a directory.
 - **What a listing is asked for is a prefix, and not a key:** every key, the keys of a
   directory, or the keys that begin as a name does. It is held to what a key is, but for its
   last part, which may be empty or the beginning of a name, and is not `..`. No object is read or
@@ -37,7 +51,8 @@ version or its digest in it, is read and written plainly.
 - **A store lists what it has under names that are keys,** in the order of their keys as bytes,
   and passes over anything else that is there.
 - **The vectors** are in `testdata/vectors/keys.json`: each case is a `text`, whether it is
-  taken as a `key` or as a `prefix`, and `ok` or the code of the error.
+  taken as a `key`, as a `folder`, which is the key of an object that is named as a folder, or
+  as a `prefix`, and `ok` or the code of the error.
 
 ### What a store answers
 
@@ -118,6 +133,7 @@ may.
 | `invalid-key` | text is not the key of an object, or not what keys begin with |
 | `access-denied` | a store refused what was asked of it: whoever asks may not, or has credentials that cannot be used |
 | `no-credentials` | something was asked that needs credentials, and the machine has none: a store that is read as anybody may read it is not written |
+| `unsupported` | a store cannot do what was asked of it, whoever asks: a directory cannot hold an object that is named as a folder |
 | `io` | reading or writing failed; the message names what it was at: a file, a directory or the address of an object |
 
 A URL that has a user in it is not written back in an error, since the user may be a secret.
@@ -163,6 +179,10 @@ server is read without saying who reads.
   never listed.
 - **A copy** is a write of the bytes of the file that was found.
 - **A listing** walks the directory the prefix is in, and not the whole of the store.
+- **An object that is named as a folder cannot be held:** its name is a directory's. There is
+  none to read: reading one, its size and its media type say that there is none, and deleting
+  one is no error. Writing one, plainly or on a condition, and copying to one, is `unsupported`,
+  and nothing is made. Of one there is none to copy.
 
 ### Over HTTPS
 
@@ -175,7 +195,8 @@ in a directory or a bucket, and served by whatever serves that.
   `http` to `localhost`, `127.0.0.1` and `::1`, where nobody is between to listen.
 - **A key is written as the path of a URL** so that it asks for the object under that key and
   for no other: `a/b?c` is not the object `a/b`.
-  - The `/` between its parts stays.
+  - The `/` between its parts stays, and so does the `/` at the end of the key of an object that
+    is named as a folder: `v2/` is asked for as `v2/`.
   - Written as they are: the letters `A` to `Z` and `a` to `z`, the digits, and
     `-` `.` `_` `~` `!` `$` `&` `'` `(` `)` `*` `,` `;` `=` `:` `@`. So `sha256:0a1b` is asked
     for as it is written.

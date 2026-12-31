@@ -530,7 +530,7 @@ impl Store for GcsStore {
                 let Some(key) = object
                     .name
                     .strip_prefix(&self.prefix)
-                    .and_then(|key| ObjectKey::new(key).ok())
+                    .and_then(|key| key.parse::<ObjectKey>().ok())
                 else {
                     continue;
                 };

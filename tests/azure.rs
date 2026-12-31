@@ -296,6 +296,85 @@ fn a_store_in_a_container() {
     store.delete(&k("c/copy")).unwrap();
     assert_eq!(store.size(&k("c/copy")).unwrap(), Size::Missing);
 
+    // An object that is named as a folder, which is what answers a request
+    // for a path that ends in `/` where the container is served: it is held as
+    // any other object is.
+    let v2 = ObjectKey::folder("api/v2/").unwrap();
+    let served = Meta::of("application/json").cache_control("no-cache");
+    assert_eq!(store.size(&v2).unwrap(), Size::Missing);
+    let mut out = Vec::new();
+    assert!(!store.read(&v2, &mut out).unwrap());
+    store.write(&v2, &file("7", b"{}"), &served).unwrap();
+    assert!(store.read(&v2, &mut out).unwrap());
+    assert_eq!(out, b"{}");
+    assert_eq!(store.size(&v2).unwrap(), Size::Known(2));
+    assert_eq!(
+        store.media_type(&v2).unwrap().as_deref(),
+        Some("application/json")
+    );
+    let mut rest = Vec::new();
+    assert!(store.read_from(&v2, 1, &mut rest).unwrap());
+    assert_eq!(rest, b"}");
+    // it is not the object whose key has no `/` at its end
+    assert_eq!(store.size(&k("api/v2")).unwrap(), Size::Missing);
+    // it is listed under its key as it is, with what is under it
+    store
+        .write(&k("api/v2/under"), &file("8", b"under"), &none)
+        .unwrap();
+    let under: Vec<String> = store
+        .list(&v2.as_prefix())
+        .unwrap()
+        .into_iter()
+        .map(|object| object.key.to_string())
+        .collect();
+    assert_eq!(under, ["api/v2/", "api/v2/under"]);
+    assert!(store.list(&p("api/")).unwrap()[0].key.is_folder());
+    // written on a condition, as any other
+    let other = ObjectKey::folder("api/v3/").unwrap();
+    assert_eq!(
+        store
+            .write_if(&other, &file("7", b"{}"), &When::Absent, &served)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(
+        store
+            .write_if(&other, &file("9", b"[]"), &When::Absent, &served)
+            .unwrap(),
+        Wrote::Conflict
+    );
+    let mut out = Vec::new();
+    let Got::Found(Some(tag)) = store.read_versioned(&other, None, &mut out).unwrap() else {
+        panic!()
+    };
+    assert_eq!(out, b"{}");
+    assert_eq!(
+        store
+            .write_if(&other, &file("9", b"[]"), &When::Is(tag), &served)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(
+        store.media_type(&other).unwrap().as_deref(),
+        Some("application/json")
+    );
+    // copied to and from
+    let copy = ObjectKey::folder("api/copy/").unwrap();
+    assert!(store.copy(&other, &copy).unwrap());
+    assert!(store.copy(&copy, &k("api/plain")).unwrap());
+    let mut out = Vec::new();
+    assert!(store.read(&k("api/plain"), &mut out).unwrap());
+    assert_eq!(out, b"[]");
+    assert_eq!(
+        store.media_type(&copy).unwrap().as_deref(),
+        Some("application/json")
+    );
+    for key in [&v2, &other, &copy, &k("api/v2/under"), &k("api/plain")] {
+        store.delete(key).unwrap();
+    }
+    assert_eq!(store.size(&v2).unwrap(), Size::Missing);
+    assert!(store.list(&p("api/")).unwrap().is_empty());
+
     // an object that is too large to be sent in one request
     let big: Vec<u8> = (0..(70u32 << 20) + 17).map(|n| (n % 251) as u8).collect();
     store

@@ -12,7 +12,7 @@
 //! two writers change a store without a lock that both must hold.
 
 use crate::key::{ObjectKey, Prefix};
-use crate::{Result, error::io_at};
+use crate::{Error, Result, error::io_at};
 use sha2::{Digest, Sha512};
 use std::{
     collections::BTreeMap,
@@ -258,6 +258,10 @@ const LOCK: &str = ".lock";
 /// condition it is written on holds when it is written. Reading takes no
 /// lock: an object is put in place whole, by renaming it.
 ///
+/// **An object that is named as a folder cannot be held:** its name is a
+/// directory's here. There is none to read, and writing one is
+/// [`Error::Unsupported`].
+///
 /// **A media type is not kept.** A file has none, and nothing is written
 /// beside it to say one: [`Source::media_type`] answers none for every
 /// object.
@@ -278,6 +282,14 @@ impl FsStore {
 
     fn path(&self, key: &ObjectKey) -> PathBuf {
         self.root.join(key.as_str())
+    }
+
+    /// What writing an object that is named as a folder is.
+    fn no_folders(&self, key: &ObjectKey) -> Error {
+        Error::Unsupported(format!(
+            "{}: a directory cannot hold an object that is named as a folder",
+            self.path(key).display()
+        ))
     }
 
     /// The version of the file at `path`, if there is one.
@@ -337,6 +349,9 @@ impl FsStore {
 
 impl Source for FsStore {
     fn read(&self, key: &ObjectKey, to: &mut dyn Write) -> Result<bool> {
+        if key.is_folder() {
+            return Ok(false);
+        }
         let path = self.path(key);
         match File::open(&path) {
             Ok(mut file) => {
@@ -349,6 +364,9 @@ impl Source for FsStore {
     }
 
     fn read_from(&self, key: &ObjectKey, offset: u64, to: &mut dyn Write) -> Result<bool> {
+        if key.is_folder() {
+            return Ok(false);
+        }
         let path = self.path(key);
         match File::open(&path) {
             Ok(mut file) => {
@@ -372,6 +390,10 @@ impl Source for FsStore {
         known: Option<&Tag>,
         to: &mut dyn Write,
     ) -> Result<Got> {
+        // a name that is a directory's is no object's
+        if key.is_folder() {
+            return Ok(Got::Missing);
+        }
         let path = self.path(key);
         let mut file = match File::open(&path) {
             Ok(file) => file,
@@ -390,6 +412,9 @@ impl Source for FsStore {
     }
 
     fn size(&self, key: &ObjectKey) -> Result<Size> {
+        if key.is_folder() {
+            return Ok(Size::Missing);
+        }
         let path = self.path(key);
         match fs::metadata(&path) {
             Ok(found) if found.is_file() => Ok(Size::Known(found.len())),
@@ -407,6 +432,9 @@ impl Source for FsStore {
 
 impl Store for FsStore {
     fn write(&self, key: &ObjectKey, from: &Path, _meta: &Meta) -> Result<()> {
+        if key.is_folder() {
+            return Err(self.no_folders(key));
+        }
         let path = self.path(key);
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(io_at(dir))?;
@@ -414,6 +442,9 @@ impl Store for FsStore {
     }
 
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, _meta: &Meta) -> Result<Wrote> {
+        if key.is_folder() {
+            return Err(self.no_folders(key));
+        }
         let path = self.path(key);
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(io_at(dir))?;
@@ -441,6 +472,12 @@ impl Store for FsStore {
     }
 
     fn copy(&self, from: &ObjectKey, to: &ObjectKey) -> Result<bool> {
+        if to.is_folder() {
+            return Err(self.no_folders(to));
+        }
+        if from.is_folder() {
+            return Ok(false);
+        }
         let source = self.path(from);
         match fs::metadata(&source) {
             Ok(found) if found.is_file() => {}
@@ -466,6 +503,11 @@ impl Store for FsStore {
     }
 
     fn delete(&self, key: &ObjectKey) -> Result<()> {
+        // there is none to delete, and the directory of that name is not
+        // an object
+        if key.is_folder() {
+            return Ok(());
+        }
         let path = self.path(key);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),

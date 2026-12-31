@@ -727,7 +727,7 @@ impl Store for S3Store {
                     let Some(key) = object
                         .key()
                         .and_then(|key| key.strip_prefix(&self.prefix))
-                        .and_then(|key| ObjectKey::new(key).ok())
+                        .and_then(|key| key.parse::<ObjectKey>().ok())
                     else {
                         continue;
                     };
@@ -880,6 +880,15 @@ mod tests {
             cache_control(&store, "a/asked").as_deref(),
             Some("no-cache")
         );
+
+        // an object that is named as a folder has what was said of it too
+        let v2 = ObjectKey::folder("api/v2/").unwrap();
+        store.write(&v2, &file, &asked).unwrap();
+        assert_eq!(
+            cache_control(&store, "api/v2/").as_deref(),
+            Some("no-cache")
+        );
+        store.delete(&v2).unwrap();
 
         // a copy has what the object it is a copy of has, and none where
         // that has none

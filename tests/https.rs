@@ -440,6 +440,9 @@ fn cases() -> Vec<Case> {
         case("braces-and-the-rest", "a/^`{|}", "a/%5E%60%7B%7C%7D"),
         case("a-tab", "a/b\tc", "a/b%09c"),
         case("not-ascii", "caf\u{e9}/\u{65e5}", "caf%C3%A9/%E6%97%A5"),
+        // the key of an object that is named as a folder keeps its /
+        case("a-folder", "v2/", "v2/"),
+        case("a-folder-in-folders", "a/b c/d:e/", "a/b%20c/d:e/"),
         case(
             "every-one-in-a-key",
             "a b/c+d?e#f%g:h",

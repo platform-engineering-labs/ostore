@@ -87,7 +87,10 @@ fn main() -> ostore::Result<()> {
 ```
 
 Every error has a code, `Error::code()`, which does not change: `invalid-store`, `invalid-key`,
-`access-denied`, `no-credentials` and `io`.
+`access-denied`, `no-credentials`, `unsupported` and `io`.
+
+A key does not end in `/`, except one made with `ObjectKey::folder("v2/")`: an object named as a
+folder, which a bucket holds like any other and a directory cannot (`unsupported`).
 
 A store in a bucket drives its cloud's client on a runtime of its own. Do not call one from a
 thread that is running asynchronous tasks: call it from a thread for blocking work, such as

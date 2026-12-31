@@ -9,7 +9,8 @@ use ostore::{ObjectKey, Prefix};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// A case: `text` as a `key` or as a `prefix`, and whether it is one.
+/// A case: `text` as a `key`, as a `folder`, which is the key of an object
+/// that is named as a folder, or as a `prefix`, and whether it is one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Case {
     name: String,
@@ -60,6 +61,31 @@ fn cases() -> Vec<Case> {
         case("key", "a-backslash", "a\\b", bad),
         case("key", "a-backslash-between-parts", "a\\..\\b", bad),
         case("key", "a-nul", "a\0b", bad),
+        // the key of an object that is named as a folder is a key and one /
+        case("folder", "one-part", "v2/", ok),
+        case("folder", "parts", "a/b/", ok),
+        case(
+            "folder",
+            "a-name-that-begins-with-a-dot",
+            ".well-known/",
+            ok,
+        ),
+        case("folder", "signs", "a/b c+d?e:f/", ok),
+        case("folder", "not-ascii", "caf\u{e9}/", ok),
+        case("folder", "no-slash-at-its-end", "v2", bad),
+        case("folder", "parts-and-no-slash-at-their-end", "a/b", bad),
+        case("folder", "empty", "", bad),
+        case("folder", "a-slash-alone", "/", bad),
+        case("folder", "two-slashes-alone", "//", bad),
+        case("folder", "ends-with-two-slashes", "a//", bad),
+        case("folder", "begins-with-a-slash", "/a/", bad),
+        case("folder", "an-empty-part", "a//b/", bad),
+        case("folder", "a-dot-alone", "./", bad),
+        case("folder", "two-dots-alone", "../", bad),
+        case("folder", "a-part-that-is-a-dot", "a/./", bad),
+        case("folder", "a-part-that-is-two-dots", "a/../", bad),
+        case("folder", "a-backslash", "a\\b/", bad),
+        case("folder", "a-nul", "a\0/", bad),
         // a prefix is how keys begin: every key, the keys under a
         // directory, or the keys that begin as a name does
         case("prefix", "every-key", "", ok),
@@ -92,9 +118,21 @@ fn run(cases: &[Case]) {
     for case in cases {
         let got = match case.kind.as_str() {
             "key" => ObjectKey::new(case.text.as_str()).map(|key| key.to_string()),
+            "folder" => ObjectKey::folder(case.text.as_str()).map(|key| key.to_string()),
             "prefix" => Prefix::new(case.text.as_str()).map(|prefix| prefix.to_string()),
             other => panic!("{}: {other:?} is no kind of case", case.name),
         };
+        // What a key is written as is read back as that key: text that ends
+        // in / is read as the key of an object that is named as a folder,
+        // and other text as a key that is not one.
+        if (case.kind == "folder") == case.text.ends_with('/') && case.kind != "prefix" {
+            let read = case.text.parse::<ObjectKey>();
+            assert_eq!(read.is_ok(), got.is_ok(), "{}", case.name);
+            if let Ok(read) = read {
+                assert_eq!(read.as_str(), case.text, "{}", case.name);
+                assert_eq!(read.is_folder(), case.kind == "folder", "{}", case.name);
+            }
+        }
         match got {
             // what is taken is kept as it was given
             Ok(kept) => {
@@ -162,4 +200,32 @@ fn a_key_is_checked_once_and_a_prefix_is_not_a_key() {
     // the prefix that is a key lists the object alone, and what else begins
     // as it does
     assert_eq!(k("a/one").as_prefix().as_str(), "a/one");
+}
+
+#[test]
+fn an_object_that_is_named_as_a_folder_is_asked_for_by_name() {
+    // a key that ends in / is not made unless it is asked for
+    assert_eq!(ObjectKey::new("v2/").unwrap_err().code(), "invalid-key");
+    let folder = ObjectKey::folder("v2/").unwrap();
+    assert!(folder.is_folder());
+    assert!(!ObjectKey::new("v2").unwrap().is_folder());
+    assert_eq!(folder.as_str(), "v2/");
+    assert_eq!(folder, "v2/");
+    assert_eq!(folder.to_string(), "v2/");
+    assert_ne!(folder, ObjectKey::new("v2").unwrap());
+    // what it is written as is read back as it
+    assert_eq!(folder.to_string().parse::<ObjectKey>().unwrap(), folder);
+    assert_eq!("a/b/".parse::<ObjectKey>().unwrap().as_str(), "a/b/");
+    assert_eq!(
+        "a//".parse::<ObjectKey>().unwrap_err().code(),
+        "invalid-key"
+    );
+    // its prefix is the prefix of the same text
+    assert_eq!(folder.as_prefix(), Prefix::new("v2/").unwrap());
+    let error = ObjectKey::folder("v2").unwrap_err();
+    assert_eq!(error.code(), "invalid-key");
+    assert_eq!(
+        error.to_string(),
+        "\"v2\" is not a valid key of an object named as a folder"
+    );
 }

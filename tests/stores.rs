@@ -303,6 +303,171 @@ fn the_version_of_a_file_is_the_digest_of_its_contents() {
     );
 }
 
+/// An object that is named as a folder: its key ends in `/`.
+fn folder(text: &str) -> ObjectKey {
+    ObjectKey::folder(text).unwrap()
+}
+
+/// Memory holds an object that is named as a folder as it holds any other.
+#[test]
+fn an_object_named_as_a_folder_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"{}").unwrap();
+    let json = Meta::of("application/json").cache_control("no-cache");
+    let read = |key: &ObjectKey| {
+        let mut out = Vec::new();
+        store.read(key, &mut out).unwrap().then_some(out)
+    };
+
+    assert_eq!(read(&folder("v2/")), None);
+    assert_eq!(store.size(&folder("v2/")).unwrap(), Size::Missing);
+    store.write(&folder("v2/"), &file, &json).unwrap();
+    assert_eq!(read(&folder("v2/")).unwrap(), b"{}");
+    assert_eq!(store.size(&folder("v2/")).unwrap(), Size::Known(2));
+    assert_eq!(
+        store.media_type(&folder("v2/")).unwrap().as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        store.cache_control(&folder("v2/")).as_deref(),
+        Some("no-cache")
+    );
+    let mut rest = Vec::new();
+    assert!(store.read_from(&folder("v2/"), 1, &mut rest).unwrap());
+    assert_eq!(rest, b"}");
+    // it is not the object whose key has no / at its end, nor one under it
+    assert_eq!(read(&k("v2")), None);
+    std::fs::write(&file, b"under").unwrap();
+    store.write(&k("v2/under"), &file, &Meta::none()).unwrap();
+    store.write(&k("v2"), &file, &Meta::none()).unwrap();
+    assert_eq!(read(&folder("v2/")).unwrap(), b"{}");
+
+    // written on a condition, as any other
+    assert_eq!(
+        store
+            .write_if(&folder("v2/"), &file, &When::Absent, &json)
+            .unwrap(),
+        Wrote::Conflict
+    );
+    assert_eq!(
+        store
+            .write_if(&folder("w/x/"), &file, &When::Absent, &json)
+            .unwrap(),
+        Wrote::Written
+    );
+    let mut out = Vec::new();
+    let Got::Found(Some(tag)) = store
+        .read_versioned(&folder("v2/"), None, &mut out)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        store
+            .write_if(&folder("v2/"), &file, &When::Is(tag), &json)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(read(&folder("v2/")).unwrap(), b"under");
+
+    // copied to and from, with what is said of it
+    assert!(store.copy(&folder("v2/"), &folder("copy/")).unwrap());
+    assert!(store.copy(&folder("v2/"), &k("plain")).unwrap());
+    assert!(!store.copy(&folder("none/"), &k("plain")).unwrap());
+    assert_eq!(read(&folder("copy/")).unwrap(), b"under");
+    assert_eq!(
+        store.media_type(&folder("copy/")).unwrap().as_deref(),
+        Some("application/json")
+    );
+
+    // and listed under its key as it is
+    let listed = |prefix: &str| -> Vec<String> {
+        let objects = store.list(&p(prefix)).unwrap();
+        objects.into_iter().map(|o| o.key.to_string()).collect()
+    };
+    assert_eq!(
+        listed(""),
+        ["copy/", "plain", "v2", "v2/", "v2/under", "w/x/"]
+    );
+    assert_eq!(listed("v2/"), ["v2/", "v2/under"]);
+    // the prefix of a folder is the prefix of the same text
+    assert_eq!(store.list(&folder("v2/").as_prefix()).unwrap().len(), 2);
+    for object in store.list(&p("")).unwrap() {
+        assert_eq!(object.key.is_folder(), object.key.ends_with('/'));
+    }
+
+    store.delete(&folder("v2/")).unwrap();
+    assert_eq!(read(&folder("v2/")), None);
+    assert_eq!(listed("v2"), ["v2", "v2/under"]);
+    store.delete(&folder("v2/")).unwrap();
+}
+
+/// A directory cannot hold an object that is named as a folder: the name
+/// is a directory's there. There is none to read, and writing one is said
+/// to be what a directory cannot do.
+#[test]
+fn an_object_named_as_a_folder_is_not_held_in_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let store = FsStore::new(&root);
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"{}").unwrap();
+    let none = Meta::none();
+    // with no directory of that name, and with one
+    for round in 0..2 {
+        let mut out = Vec::new();
+        assert!(!store.read(&folder("v2/"), &mut out).unwrap());
+        assert!(!store.read_from(&folder("v2/"), 1, &mut out).unwrap());
+        assert_eq!(
+            store
+                .read_versioned(&folder("v2/"), None, &mut out)
+                .unwrap(),
+            Got::Missing
+        );
+        assert!(out.is_empty());
+        assert_eq!(store.size(&folder("v2/")).unwrap(), Size::Missing);
+        assert_eq!(store.media_type(&folder("v2/")).unwrap(), None);
+
+        let error = store.write(&folder("v2/"), &file, &none).unwrap_err();
+        assert_eq!(error.code(), "unsupported", "{error}");
+        assert!(error.to_string().contains("folder"), "{error}");
+        assert!(error.to_string().contains("v2"), "{error}");
+        for when in [When::Absent, When::Is(Tag("stale".to_string()))] {
+            let error = store
+                .write_if(&folder("v2/"), &file, &when, &none)
+                .unwrap_err();
+            assert_eq!(error.code(), "unsupported", "{error}");
+        }
+        // a copy to one is not made, whether or not there is what to copy
+        for from in [k("a/one"), k("a/none"), folder("w/")] {
+            let error = store.copy(&from, &folder("v2/")).unwrap_err();
+            assert_eq!(error.code(), "unsupported", "{from}: {error}");
+        }
+        // and of one there is none to copy
+        assert!(!store.copy(&folder("v2/"), &k("a/copy")).unwrap());
+        assert_eq!(store.size(&k("a/copy")).unwrap(), Size::Missing);
+        store.delete(&folder("v2/")).unwrap();
+
+        if round == 0 {
+            // nothing was made for what was refused
+            assert!(!root.join("v2").exists());
+            store.write(&k("a/one"), &file, &none).unwrap();
+            store.write(&k("v2/under"), &file, &none).unwrap();
+        }
+    }
+    // the directory of that name, and what is in it, is as it was
+    let listed: Vec<String> = store
+        .list(&folder("v2/").as_prefix())
+        .unwrap()
+        .into_iter()
+        .map(|object| object.key.to_string())
+        .collect();
+    assert_eq!(listed, ["v2/under"]);
+    assert_eq!(store.list(&p("")).unwrap().len(), 2);
+}
+
 #[test]
 fn a_url_names_a_store() {
     let dir = tempfile::tempdir().unwrap();

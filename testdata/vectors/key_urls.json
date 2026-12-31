@@ -16,5 +16,7 @@
 {"name":"braces-and-the-rest","key":"a/^`{|}","expect":{"result":"ok","path":"a/%5E%60%7B%7C%7D"}},
 {"name":"a-tab","key":"a/b\tc","expect":{"result":"ok","path":"a/b%09c"}},
 {"name":"not-ascii","key":"café/日","expect":{"result":"ok","path":"caf%C3%A9/%E6%97%A5"}},
+{"name":"a-folder","key":"v2/","expect":{"result":"ok","path":"v2/"}},
+{"name":"a-folder-in-folders","key":"a/b c/d:e/","expect":{"result":"ok","path":"a/b%20c/d:e/"}},
 {"name":"every-one-in-a-key","key":"a b/c+d?e#f%g:h","expect":{"result":"ok","path":"a%20b/c%2Bd%3Fe%23f%25g:h"}}
 ]

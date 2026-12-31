@@ -23,6 +23,10 @@ pub enum Error {
     /// written.
     #[error("access denied: {0}")]
     NoCredentials(String),
+    /// A store cannot do what was asked of it, whoever asks: a directory
+    /// cannot hold an object that is named as a folder.
+    #[error("{0}")]
+    Unsupported(String),
     /// Reading or writing failed. The message names what it was at: a file,
     /// a directory, or the address of an object.
     #[error(transparent)]
@@ -40,6 +44,7 @@ impl Error {
             Error::InvalidKey(..) => "invalid-key",
             Error::AccessDenied(_) => "access-denied",
             Error::NoCredentials(_) => "no-credentials",
+            Error::Unsupported(_) => "unsupported",
             Error::Io(_) => "io",
         }
     }
