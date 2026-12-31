@@ -27,6 +27,7 @@ use google_cloud_storage::{
     model_ext::ReadRange,
 };
 use std::{
+    collections::BTreeMap,
     fmt,
     io::{self, Write},
     path::Path,
@@ -307,6 +308,11 @@ impl GcsStore {
         if let Some(media_type) = &meta.media_type {
             request = request.set_content_type(media_type);
         }
+        // each name is the object's own, and is answered as the header
+        // `x-goog-meta-<name>`
+        if !meta.metadata.is_empty() {
+            request = request.set_metadata(&meta.metadata);
+        }
         if let Some(generation) = only {
             request = request.set_if_generation_match(generation);
         }
@@ -421,10 +427,28 @@ impl Source for GcsStore {
             }
         })
     }
+
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+        self.runtime.block_on(async {
+            let request = self
+                .control
+                .get_object()
+                .set_bucket(&self.bucket)
+                .set_object(self.key(key));
+            match request.send().await {
+                Ok(found) => Ok(Some(found.metadata.into_iter().collect())),
+                Err(error) => {
+                    self.failed(key, error)?;
+                    Ok(None)
+                }
+            }
+        })
+    }
 }
 
 impl Store for GcsStore {
     fn write(&self, key: &ObjectKey, from: &Path, meta: &Meta) -> Result<()> {
+        meta.check()?;
         self.writable()?;
         self.runtime.block_on(async {
             match self.put(key, from, None, meta).await? {
@@ -439,6 +463,7 @@ impl Store for GcsStore {
     }
 
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
+        meta.check()?;
         self.writable()?;
         let only = match when {
             When::Absent => 0,

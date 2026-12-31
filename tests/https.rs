@@ -28,6 +28,9 @@ struct Rules {
     wrong_parts: bool,
     /// Where the path of each request is put, as it was sent.
     asked: Option<Arc<Mutex<Vec<String>>>>,
+    /// What the header of a name of metadata begins with, as the bucket
+    /// behind the server has it: none sends none.
+    metadata: Option<&'static str>,
 }
 
 /// What `path` names: each `%` and two hexadecimal digits as the byte they
@@ -134,10 +137,20 @@ fn answer(stream: TcpStream, store: &MemoryStore, rules: &Rules) {
         // A path that is taken apart as a URL is, at its `?`, names what is
         // before it: a server does no other.
         let key = &decoded(key.split(['?', '#']).next().unwrap());
-        let kind = match store.media_type(&k(key)).unwrap() {
+        let mut kind = match store.media_type(&k(key)).unwrap() {
             Some(kind) => format!("Content-Type: {kind}\r\n"),
             None => String::new(),
         };
+        if let Some(begins) = rules.metadata {
+            for (name, value) in store.metadata(&k(key)).unwrap().unwrap_or_default() {
+                // Blob Storage has no `-` in a name
+                let name = match begins {
+                    "x-ms-meta-" => name.replace('-', "_"),
+                    _ => name,
+                };
+                kind.push_str(&format!("{begins}{name}: {value}\r\n"));
+            }
+        }
         let mut body = Vec::new();
         match store
             .read_versioned(&k(key), known.as_ref(), &mut body)
@@ -377,6 +390,45 @@ fn an_object_is_read_from_an_offset() {
     let error = source.read_from(&k("a/one"), 4, &mut out).unwrap_err();
     assert_eq!(error.code(), "io");
     assert!(out.is_empty());
+}
+
+#[test]
+fn the_metadata_of_an_object_is_what_the_server_says_as_a_bucket_does() {
+    let store = store_with(&[("a/plain", b"plain")]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("index");
+    std::fs::write(&file, b"{}").unwrap();
+    let said = Meta::of("application/json")
+        .with("docker-content-digest", "sha256:0a1b")
+        .with("built-by", "a b");
+    store.write(&k("a/index.json"), &file, &said).unwrap();
+
+    // whichever bucket is behind the server, the names are the ones that
+    // were written
+    for begins in ["x-amz-meta-", "x-goog-meta-", "x-ms-meta-"] {
+        let rules = Rules {
+            metadata: Some(begins),
+            ..Rules::default()
+        };
+        let source = HttpSource::new(&serve(store.clone(), rules), HttpAuth::None).unwrap();
+        assert_eq!(
+            source.metadata(&k("a/index.json")).unwrap().unwrap(),
+            said.metadata,
+            "{begins}"
+        );
+        assert!(source.metadata(&k("a/plain")).unwrap().unwrap().is_empty());
+        assert_eq!(source.metadata(&k("a/none")).unwrap(), None);
+    }
+    // a server that leaves the headers out says none of an object
+    let source = HttpSource::new(&serve(store, Rules::default()), HttpAuth::None).unwrap();
+    assert!(
+        source
+            .metadata(&k("a/index.json"))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(source.metadata(&k("a/none")).unwrap(), None);
 }
 
 #[test]

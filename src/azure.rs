@@ -39,6 +39,7 @@ use azure_storage_blob::{
 };
 use futures_util::StreamExt;
 use std::{
+    collections::{BTreeMap, HashMap},
     fmt,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -144,6 +145,32 @@ fn answer(error: &azure_core::Error) -> Answer {
         None if matches!(error.kind(), azure_core::error::ErrorKind::Credential) => Answer::Denied,
         None => Answer::Other,
     }
+}
+
+/// A name of metadata as Blob Storage has it. Blob Storage takes letters,
+/// digits and `_` in a name, and no `-`: each `-` is written `_`. So the
+/// name `docker-content-digest` is kept as `docker_content_digest`, and is
+/// answered as the header `x-ms-meta-docker_content_digest`.
+fn name_to(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// The name that Blob Storage has as `kept`: each `_` is a `-`. A name that
+/// is given here has no `_` in it, so the one it was is the one this gives.
+/// Blob Storage gives a name in the case it was written in, and takes it in
+/// any: it is given in lower case, as every name here is.
+fn name_from(kept: &str) -> String {
+    kept.replace('_', "-").to_ascii_lowercase()
+}
+
+/// What is said of an object besides, as Blob Storage takes it.
+fn said(meta: &Meta) -> Option<HashMap<String, String>> {
+    (!meta.metadata.is_empty()).then(|| {
+        meta.metadata
+            .iter()
+            .map(|(name, value)| (name_to(name), value.clone()))
+            .collect()
+    })
 }
 
 fn set(name: &str) -> Option<String> {
@@ -400,6 +427,7 @@ impl AzureStore {
         let mut options = BlockBlobClientUploadOptions {
             blob_cache_control: meta.cache_control.clone(),
             blob_content_type: meta.media_type.clone(),
+            metadata: said(meta),
             ..Default::default()
         };
         match when {
@@ -514,10 +542,32 @@ impl Source for AzureStore {
             }
         })
     }
+
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+        self.runtime.block_on(async {
+            match self.blob(key).get_properties(None).await {
+                Ok(found) => {
+                    let kept = found
+                        .metadata()
+                        .map_err(|error| self.refused(key, &error))?;
+                    Ok(Some(
+                        kept.into_iter()
+                            .map(|(name, value)| (name_from(&name), value))
+                            .collect(),
+                    ))
+                }
+                Err(error) => {
+                    self.failed(key, error)?;
+                    Ok(None)
+                }
+            }
+        })
+    }
 }
 
 impl Store for AzureStore {
     fn write(&self, key: &ObjectKey, from: &Path, meta: &Meta) -> Result<()> {
+        meta.check()?;
         self.writable()?;
         self.runtime.block_on(async {
             match self.put(key, from, None, meta).await? {
@@ -531,6 +581,7 @@ impl Store for AzureStore {
     }
 
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
+        meta.check()?;
         self.writable()?;
         self.runtime.block_on(async {
             match self.put(key, from, Some(when), meta).await? {

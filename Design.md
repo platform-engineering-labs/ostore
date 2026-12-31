@@ -108,13 +108,47 @@ value:
   version or its digest in its name, and `no-cache` for one that does. The library says each
   itself.
 
+### Metadata
+
+- **An object is written with metadata, or with none:** names and their values, which whoever
+  writes the object says of it. A bucket keeps them with the object, and whatever serves the
+  bucket answers with each as a header of the bucket's own. That is how a header that a bucket
+  does not send is sent: a rule in what serves the bucket makes it of the header the bucket
+  does send.
+- **A name** is 1 to 64 lower case ASCII letters, digits and `-`, and begins with a letter:
+  `docker-content-digest`. That is what is the same name in every store: S3 keeps a name in
+  lower case, and Blob Storage takes letters, digits and `_` alone, so that a `-` is written
+  there as `_`, and a name with `_` in it would not be told from one with `-`.
+- **A value** is 1 to 1024 bytes of printable ASCII, from the space to `~`, and neither begins
+  nor ends with a space: a header's value is given without the spaces around it.
+- **Anything else is `invalid-metadata`,** when the object is written and before anything is
+  asked of a bucket. Every store says so, and one that keeps no metadata as well. The value is
+  not written back in the error.
+- **What is said under a name twice** is what was said last.
+- **A bucket holds so much of it and no more,** counting every name and value of an object
+  together: S3 holds 2 KB. More than a bucket holds is refused by the bucket, as `io`.
+- **A store says the metadata of an object as it has it:** there is none where there is no
+  object, and it is empty where nothing was said or the store keeps none. A name that another
+  wrote, and that is not as a name is here, is given as the bucket has it.
+- **A directory keeps none,** and memory keeps what an object was written with.
+- **The header a name is answered as,** where the store is served over HTTPS:
+
+  | Store | The name `docker-content-digest` is answered as |
+  |---|---|
+  | S3 | `x-amz-meta-docker-content-digest` |
+  | Google Cloud Storage | `x-goog-meta-docker-content-digest` |
+  | Azure Blob Storage | `x-ms-meta-docker_content_digest` |
+
+- **The vectors** are in `testdata/vectors/metadata.json`: each case is a `metadata_name` and
+  a `value`, and `ok` or the code of the error.
+
 ### Copies
 
 - **A copy is made by the store:** the object under one key is copied to another key of the
   same store, and its bytes do not pass through whoever asks. Whatever is under the other key
   is written over.
-- **The copy has the media type** of the object it is a copy of, and in a bucket its
-  `Cache-Control`.
+- **The copy has the media type** of the object it is a copy of, its metadata, and in a bucket
+  its `Cache-Control`.
 - **Of an object that is not there, there is no copy:** that is said, and is no error, and what
   is under the other key stays as it was.
 - **An object that is copied to its own key** is as it was, and what is said is whether it is
@@ -133,6 +167,7 @@ may.
 | `invalid-key` | text is not the key of an object, or not what keys begin with |
 | `access-denied` | a store refused what was asked of it: whoever asks may not, or has credentials that cannot be used |
 | `no-credentials` | something was asked that needs credentials, and the machine has none: a store that is read as anybody may read it is not written |
+| `invalid-metadata` | what is said of an object when it is written has a name or a value that no store keeps as it is given |
 | `unsupported` | a store cannot do what was asked of it, whoever asks: a directory cannot hold an object that is named as a folder |
 | `io` | reading or writing failed; the message names what it was at: a file, a directory or the address of an object |
 
@@ -229,6 +264,12 @@ in a directory or a bucket, and served by whatever serves that.
   object that ends at the offset or before it. `200` is a server that gives no parts: the whole
   object is read, and what is before the offset is left out. An offset of 0 is a plain read.
 - **The media type** is the `Content-Type` the server answers to `HEAD`.
+- **The metadata** is what the server answers to `HEAD` as the headers a bucket answers its
+  metadata with: `x-amz-meta-<name>`, `x-goog-meta-<name>` and `x-ms-meta-<name>`, each without
+  what it begins with, since which kind of bucket is behind a server is not known. A name is in
+  lower case. In a name from `x-ms-meta-`, each `_` is a `-`. A name that more than one of them
+  has is given once, with the value of the first of them, in that order, that has it. What
+  serves a bucket may leave these headers out, and then an object has none.
 - **The size** is the `Content-Length` the server answers to `HEAD`. Without one, the size is
   not said.
 - **How long is waited:** 15 seconds to reach a server, 60 for it to begin its answer, and 60
@@ -268,6 +309,11 @@ A store can be kept in a bucket of AWS's S3, and read and written there.
   first.
 - **The `Cache-Control`** that was said is the object's, and S3 has none for an object that
   was written with none.
+- **Metadata** is the object's user-defined metadata, each name as it is. S3 answers a name as
+  the header `x-amz-meta-<name>`, and so does what serves the bucket. It is said when an object
+  is written in one request, on a condition, and in parts. A copy in one request keeps it, and
+  for a copy in parts it is said again. S3 holds 2 KB of it for an object, counting the bytes
+  of every name and value.
 
 ### In a container of Azure Blob Storage
 
@@ -317,6 +363,12 @@ store an S3 bucket is, with the same objects under the same keys.
   it has finished, for ten minutes at most, and a copy that failed or did not finish is `io`.
   Until it has finished, the object under the other key is there and is not yet whole.
 - **The `Cache-Control`** that was said is the blob's, and it has none where none was said.
+- **Metadata** is the blob's metadata. Blob Storage takes letters, digits and `_` in a name,
+  and no `-`: each `-` of a name is written `_`, and each `_` of a name that is read is a `-`,
+  so that the name that was written is the one that is read. A name is read in lower case: Blob
+  Storage gives it in the case it was written in, and takes it in any. Blob Storage answers the
+  name `docker-content-digest` as the header `x-ms-meta-docker_content_digest`, and a rule in
+  what serves the container is written against that. A copy keeps it.
 
 ### In a bucket of Google Cloud Storage
 
@@ -354,6 +406,8 @@ store an S3 bucket is, with the same objects under the same keys.
   what is said of the object. A large object is rewritten over more than one request, and the
   copy is there when the last is done.
 - **The `Cache-Control`** that was said is the object's, and it has none where none was said.
+- **Metadata** is the object's custom metadata, each name as it is. Cloud Storage answers a
+  name as the header `x-goog-meta-<name>`. A copy keeps it.
 
 ### Calling a store
 

@@ -255,6 +255,51 @@ fn a_store_in_memory() {
     store.write(&k("m/page"), &file, &Meta::none()).unwrap();
     assert_eq!(store.cache_control(&k("m/page")), None);
     assert_eq!(Meta::none(), Meta::default());
+
+    // What is said of an object besides, as names and their values, is
+    // kept as it was said, and a copy has it.
+    assert_eq!(store.metadata(&k("m/none")).unwrap(), None);
+    assert!(store.metadata(&k("m/page")).unwrap().unwrap().is_empty());
+    let said = Meta::of("application/json")
+        .with("docker-content-digest", "sha256:0a1b")
+        .with("built-by", "a b");
+    assert_eq!(said.media_type.as_deref(), Some("application/json"));
+    assert_eq!(said.cache_control, None);
+    store.write(&k("m/said"), &file, &said).unwrap();
+    let kept = store.metadata(&k("m/said")).unwrap().unwrap();
+    assert_eq!(
+        kept.iter().collect::<Vec<_>>(),
+        [
+            (&"built-by".to_string(), &"a b".to_string()),
+            (
+                &"docker-content-digest".to_string(),
+                &"sha256:0a1b".to_string()
+            )
+        ]
+    );
+    assert!(store.copy(&k("m/said"), &k("m/said-too")).unwrap());
+    assert_eq!(store.metadata(&k("m/said-too")).unwrap().unwrap(), kept);
+    // what is said under a name twice is what was said last
+    let again = Meta::none().with("a", "1").with("a", "2");
+    assert_eq!(
+        store
+            .write_if(&k("m/again"), &file, &When::Absent, &again)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(store.metadata(&k("m/again")).unwrap().unwrap()["a"], "2");
+    // an object that is written again has what was said of it last
+    store.write(&k("m/said"), &file, &Meta::none()).unwrap();
+    assert!(store.metadata(&k("m/said")).unwrap().unwrap().is_empty());
+    assert_eq!(store.metadata(&k("m/said-too")).unwrap().unwrap(), kept);
+    // and what no store keeps is refused, and nothing is written
+    let wrong = Meta::none().with("Not-A-Name", "x");
+    let error = store.write(&k("m/wrong"), &file, &wrong).unwrap_err();
+    assert_eq!(error.code(), "invalid-metadata");
+    assert_eq!(store.size(&k("m/wrong")).unwrap(), Size::Missing);
+    let error = store.write(&k("m/said-too"), &file, &wrong).unwrap_err();
+    assert_eq!(error.code(), "invalid-metadata");
+    assert_eq!(store.metadata(&k("m/said-too")).unwrap().unwrap(), kept);
 }
 
 #[test]
@@ -267,6 +312,19 @@ fn a_store_in_a_directory() {
     assert!(root.join("a/.lock").exists());
     // a file has no media type, and none is kept for one
     assert_eq!(store.media_type(&k("m/typed")).unwrap(), None);
+    // nor is what else is said of it: an object has none, and where there
+    // is no object there is none to have any
+    let file = dir.path().join("said");
+    std::fs::write(&file, b"said").unwrap();
+    let said = Meta::none().with("docker-content-digest", "sha256:0a1b");
+    store.write(&k("m/typed"), &file, &said).unwrap();
+    assert!(store.metadata(&k("m/typed")).unwrap().unwrap().is_empty());
+    assert_eq!(store.metadata(&k("m/none")).unwrap(), None);
+    // what no store keeps is refused all the same
+    let wrong = Meta::none().with("content_digest", "x");
+    let error = store.write(&k("m/wrong"), &file, &wrong).unwrap_err();
+    assert_eq!(error.code(), "invalid-metadata");
+    assert_eq!(store.size(&k("m/wrong")).unwrap(), Size::Missing);
     assert_eq!(
         store.list(&p("m/")).unwrap().len(),
         1,

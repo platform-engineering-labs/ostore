@@ -19,6 +19,14 @@ the version is 0.x, a minor release may change the API.
   keeps it as the object's. With none, none is set: no store takes one from an object's key. A
   library that wants `public, max-age=31536000, immutable` for what never changes and `no-cache`
   for what does says each itself.
+- **Metadata** is said of an object when it is written, in its `Meta`, as names and their
+  values: `Meta::none().with("docker-content-digest", "sha256:…")`. A bucket keeps it and
+  answers each name as a header of its own, `x-amz-meta-<name>`, `x-goog-meta-<name>` or, with
+  each `-` as `_`, `x-ms-meta-<name>`, which a rule in what serves the bucket can make another
+  header of. A copy has it. `Source::metadata` says it back. A name is 1 to 64 lower case
+  letters, digits and `-`, beginning with a letter, and a value 1 to 1024 bytes of printable
+  ASCII with no space at its beginning or end: anything else is the new error
+  `invalid-metadata`. A directory keeps none.
 - **Over HTTPS, a key is written as the path of a URL:** `%`, `?`, `#`, a space, `+` and what
   else is not safe in a part of a path are percent-encoded, so that a key asks for the object
   under it and no other. `:` and `@` are sent as they are.
@@ -31,4 +39,4 @@ the version is 0.x, a minor release may change the API.
 - **`open` and `open_source`** make the store a URL names: `s3://`, `gs://`, `az://`,
   `https://` to read, `file://` or a path.
 - **Errors** have codes: `invalid-store`, `invalid-key`, `access-denied`, `no-credentials`,
-  `unsupported` and `io`.
+  `invalid-metadata`, `unsupported` and `io`.

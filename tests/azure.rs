@@ -296,6 +296,78 @@ fn a_store_in_a_container() {
     store.delete(&k("c/copy")).unwrap();
     assert_eq!(store.size(&k("c/copy")).unwrap(), Size::Missing);
 
+    // What whoever writes an object says of it besides, as names and their
+    // values: the container keeps them, and a copy has them.
+    let said = Meta::of("application/json")
+        .cache_control("no-cache")
+        .with("docker-content-digest", "sha256:0a1b2c")
+        .with("built-by", "a b");
+    assert_eq!(store.metadata(&k("s/none")).unwrap(), None);
+    store
+        .write(&k("s/said"), &file("s1", b"{}"), &said)
+        .unwrap();
+    assert_eq!(
+        store.metadata(&k("s/said")).unwrap().unwrap(),
+        said.metadata
+    );
+    assert_eq!(
+        store.media_type(&k("s/said")).unwrap().as_deref(),
+        Some("application/json")
+    );
+    assert!(store.copy(&k("s/said"), &k("s/copy")).unwrap());
+    assert_eq!(
+        store.metadata(&k("s/copy")).unwrap().unwrap(),
+        said.metadata
+    );
+    // an object that is written on a condition has them too
+    assert_eq!(
+        store
+            .write_if(&k("s/if"), &file("s1", b"{}"), &When::Absent, &said)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(store.metadata(&k("s/if")).unwrap().unwrap(), said.metadata);
+    let other = Meta::none().with("a", "1");
+    assert_eq!(
+        store
+            .write_if(&k("s/if"), &file("s2", b"[]"), &When::Absent, &other)
+            .unwrap(),
+        Wrote::Conflict
+    );
+    assert_eq!(store.metadata(&k("s/if")).unwrap().unwrap(), said.metadata);
+    let mut out = Vec::new();
+    let Got::Found(Some(tag)) = store.read_versioned(&k("s/if"), None, &mut out).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        store
+            .write_if(&k("s/if"), &file("s2", b"[]"), &When::Is(tag), &other)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(store.metadata(&k("s/if")).unwrap().unwrap(), other.metadata);
+    // one that is written with none has none, and so has one that is
+    // written again with none
+    assert!(store.metadata(&k("a/one")).unwrap().unwrap().is_empty());
+    store
+        .write(&k("s/said"), &file("s1", b"{}"), &none)
+        .unwrap();
+    assert!(store.metadata(&k("s/said")).unwrap().unwrap().is_empty());
+    assert_eq!(
+        store.metadata(&k("s/copy")).unwrap().unwrap(),
+        said.metadata
+    );
+    // what no store keeps is refused before anything is asked of the container
+    let wrong = Meta::none().with("content_digest", "x");
+    let error = store
+        .write(&k("s/wrong"), &file("s1", b"{}"), &wrong)
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid-metadata");
+    assert_eq!(store.size(&k("s/wrong")).unwrap(), Size::Missing);
+    for key in ["s/said", "s/copy", "s/if"] {
+        store.delete(&k(key)).unwrap();
+    }
+
     // An object that is named as a folder, which is what answers a request
     // for a path that ends in `/` where the container is served: it is held as
     // any other object is.

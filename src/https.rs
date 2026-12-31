@@ -8,6 +8,7 @@ use crate::key::ObjectKey;
 use crate::store::{Got, Size, Source, Tag};
 use crate::{Error, Result};
 use std::{
+    collections::BTreeMap,
     fmt, io,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -374,6 +375,39 @@ impl Source for HttpSource {
             let said = response.headers().get(header::CONTENT_TYPE)?;
             let said = said.to_str().ok()?.trim();
             (!said.is_empty()).then(|| said.to_string())
+        }))
+    }
+
+    /// What the server answers of the object as the headers a bucket
+    /// answers its metadata with: `x-amz-meta-<name>`, `x-goog-meta-<name>`
+    /// and `x-ms-meta-<name>`, each without what it begins with, since
+    /// which kind of bucket is behind a server is not known. A name is in
+    /// lower case, as a header's is read. In a name from `x-ms-meta-`, each
+    /// `_` is a `-`: that is how a store in Blob Storage writes a `-`. A
+    /// name that more than one of them has is given once, with the value of
+    /// the first above that has it. What serves a bucket may leave these
+    /// headers out, and then there is none.
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(self.ask(true, key, None, None)?.map(|response| {
+            let mut kept = BTreeMap::new();
+            for begins in ["x-amz-meta-", "x-goog-meta-", "x-ms-meta-"] {
+                for (name, value) in response.headers() {
+                    let Some(name) = name.as_str().strip_prefix(begins) else {
+                        continue;
+                    };
+                    let Ok(value) = value.to_str() else {
+                        continue;
+                    };
+                    let name = match begins {
+                        "x-ms-meta-" => name.replace('_', "-"),
+                        _ => name.to_string(),
+                    };
+                    if !name.is_empty() {
+                        kept.entry(name).or_insert_with(|| value.trim().to_string());
+                    }
+                }
+            }
+            kept
         }))
     }
 }

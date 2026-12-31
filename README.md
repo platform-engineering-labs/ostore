@@ -8,7 +8,8 @@ one interface. A Rust library.
 A store holds objects under keys. Every store does the same things the same way:
 
 - reads an object, whole or from an offset, and says its size and its media type;
-- writes an object from a file, with a media type and a `Cache-Control`;
+- writes an object from a file, with a media type, a `Cache-Control` and metadata of the
+  caller's own, and says the media type and the metadata back;
 - says which version of an object it has, reads one only if it has changed, and writes one only
   if it is still the version that was read, or only if there is none. That is what lets two
   writers change a store without a lock that both must hold;
@@ -87,7 +88,7 @@ fn main() -> ostore::Result<()> {
 ```
 
 Every error has a code, `Error::code()`, which does not change: `invalid-store`, `invalid-key`,
-`access-denied`, `no-credentials`, `unsupported` and `io`.
+`access-denied`, `no-credentials`, `invalid-metadata`, `unsupported` and `io`.
 
 A key does not end in `/`, except one made with `ObjectKey::folder("v2/")`: an object named as a
 folder, which a bucket holds like any other and a directory cannot (`unsupported`).
@@ -110,6 +111,7 @@ is asked for as over HTTPS, in `key_urls.json`. After changing a case, write the
 
 ```sh
 cargo test --test keys -- --ignored regenerate_vectors
+cargo test --test metadata -- --ignored regenerate_vectors
 cargo test --features https --test https -- --ignored regenerate_vectors
 ```
 

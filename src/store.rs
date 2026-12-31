@@ -91,7 +91,21 @@ pub struct Meta {
     /// With none, none is set, and the bucket does as it does for an object
     /// that has none.
     pub cache_control: Option<String>,
+    /// What whoever writes the object says of it besides: names and their
+    /// values, which a bucket keeps with the object and whatever serves the
+    /// bucket answers with, each as a header of the bucket's own:
+    /// `x-amz-meta-<name>` from S3.
+    ///
+    /// A name is 1 to 64 lower case ASCII letters, digits and `-`, and
+    /// begins with a letter. A value is 1 to 1024 bytes of printable ASCII,
+    /// and neither begins nor ends with a space. That is what every store
+    /// keeps as it is given: [`Meta::check`].
+    pub metadata: BTreeMap<String, String>,
 }
+
+/// The longest a name of metadata is, and the longest a value, in bytes.
+const NAME_AT_MOST: usize = 64;
+const VALUE_AT_MOST: usize = 1024;
 
 impl Meta {
     /// Nothing is said of the object: the store keeps what it keeps for one
@@ -104,7 +118,7 @@ impl Meta {
     pub fn of(media_type: impl Into<String>) -> Meta {
         Meta {
             media_type: Some(media_type.into()),
-            cache_control: None,
+            ..Meta::default()
         }
     }
 
@@ -113,6 +127,56 @@ impl Meta {
     pub fn cache_control(mut self, value: impl Into<String>) -> Meta {
         self.cache_control = Some(value.into());
         self
+    }
+
+    /// The same, with `value` said of the object under `name`:
+    /// `Meta::none().with("docker-content-digest", "sha256:0a1b")`. What is
+    /// said under a name twice is what was said last. A name or a value
+    /// that no store keeps is refused when the object is written, and not
+    /// here.
+    pub fn with(mut self, name: impl Into<String>, value: impl Into<String>) -> Meta {
+        self.metadata.insert(name.into(), value.into());
+        self
+    }
+
+    /// Whether every store keeps what is said here as it is given. Every
+    /// store asks this before it writes, and before it asks anything of a
+    /// bucket.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidMetadata`] for a name that is not 1 to 64 lower case
+    /// ASCII letters, digits and `-`, beginning with a letter, and for a
+    /// value that is not 1 to 1024 bytes of printable ASCII, or that begins
+    /// or ends with a space.
+    pub fn check(&self) -> Result<()> {
+        for (name, value) in &self.metadata {
+            let named = (1..=NAME_AT_MOST).contains(&name.len())
+                && name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !named {
+                return Err(Error::InvalidMetadata(format!(
+                    "the name {name:?} is not 1 to 64 lower case letters, digits and hyphens, \
+                     beginning with a letter"
+                )));
+            }
+            // A header's value is given without the spaces around it, so a
+            // value that has them would not be kept as it was given.
+            let valued = (1..=VALUE_AT_MOST).contains(&value.len())
+                && value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                && !value.starts_with(' ')
+                && !value.ends_with(' ');
+            if !valued {
+                // a value may be a secret, and may be long: it is not said back
+                return Err(Error::InvalidMetadata(format!(
+                    "the value of {name:?} is not 1 to 1024 bytes of printable ASCII with no \
+                     space at its beginning or end"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -158,6 +222,12 @@ pub trait Source {
     /// none: a directory does not. A bucket may answer one of its own for an
     /// object that was written with none.
     fn media_type(&self, key: &ObjectKey) -> Result<Option<String>>;
+
+    /// What was said of the object under `key` when it was written, as
+    /// names and their values: [`Meta::metadata`]. There is none where there
+    /// is no object, and an empty map where nothing was said or the store
+    /// keeps none: a directory does not.
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>>;
 }
 
 /// A store that is read and written.
@@ -172,8 +242,8 @@ pub trait Store: Source {
 
     /// Copy the object under `from` to `to`, whatever is there, and say
     /// whether there was one to copy. The copy is made by the store: its
-    /// bytes do not pass through whoever asks. It has the media type and the
-    /// `Cache-Control` of the object it is a copy of. Copying an object to its own key changes
+    /// bytes do not pass through whoever asks. It has the media type, the
+    /// `Cache-Control` and the metadata of the object it is a copy of. Copying an object to its own key changes
     /// nothing.
     fn copy(&self, from: &ObjectKey, to: &ObjectKey) -> Result<bool>;
 
@@ -213,6 +283,10 @@ macro_rules! held {
 
             fn media_type(&self, key: &ObjectKey) -> Result<Option<String>> {
                 (**self).media_type(key)
+            }
+
+            fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+                (**self).metadata(key)
             }
         }
 
@@ -262,8 +336,9 @@ const LOCK: &str = ".lock";
 /// directory's here. There is none to read, and writing one is
 /// [`Error::Unsupported`].
 ///
-/// **A media type is not kept.** A file has none, and nothing is written
-/// beside it to say one: [`Source::media_type`] answers none for every
+/// **A media type is not kept, nor a `Cache-Control`, nor metadata.** A
+/// file has none, and nothing is written beside it to say one:
+/// [`Source::metadata`] answers an empty map for every object, and [`Source::media_type`] answers none for every
 /// object.
 #[derive(Clone, Debug)]
 pub struct FsStore {
@@ -428,10 +503,20 @@ impl Source for FsStore {
         // a file has none, and none is kept beside it
         Ok(None)
     }
+
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+        // nor is anything else that is said of it
+        Ok(match self.size(key)? {
+            Size::Missing => None,
+            _ => Some(BTreeMap::new()),
+        })
+    }
 }
 
 impl Store for FsStore {
-    fn write(&self, key: &ObjectKey, from: &Path, _meta: &Meta) -> Result<()> {
+    fn write(&self, key: &ObjectKey, from: &Path, meta: &Meta) -> Result<()> {
+        // what no store keeps is refused here too, though none of it is kept
+        meta.check()?;
         if key.is_folder() {
             return Err(self.no_folders(key));
         }
@@ -441,7 +526,8 @@ impl Store for FsStore {
         FsStore::place(from, &path, dir)
     }
 
-    fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, _meta: &Meta) -> Result<Wrote> {
+    fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
+        meta.check()?;
         if key.is_folder() {
             return Err(self.no_folders(key));
         }
@@ -565,8 +651,8 @@ impl Store for FsStore {
 
 /// A store in memory, for tests and for trying things out. An object's
 /// version is a count of the writes the store has had. It keeps the media
-/// type and the `Cache-Control` an object was written with, and answers them
-/// as they were given.
+/// type, the `Cache-Control` and the metadata an object was written with,
+/// and answers them as they were given.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     objects: Mutex<Objects>,
@@ -587,6 +673,7 @@ struct Held {
     modified: SystemTime,
     media_type: Option<String>,
     cache_control: Option<String>,
+    metadata: BTreeMap<String, String>,
 }
 
 impl MemoryStore {
@@ -673,6 +760,11 @@ impl Source for MemoryStore {
             .get(key)
             .and_then(|object| object.media_type.clone()))
     }
+
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+        let objects = self.objects.lock().unwrap();
+        Ok(objects.held.get(key).map(|object| object.metadata.clone()))
+    }
 }
 
 impl MemoryStore {
@@ -687,6 +779,7 @@ impl MemoryStore {
                 modified: SystemTime::now(),
                 media_type: meta.media_type,
                 cache_control: meta.cache_control,
+                metadata: meta.metadata,
             },
         );
     }
@@ -694,12 +787,14 @@ impl MemoryStore {
 
 impl Store for MemoryStore {
     fn write(&self, key: &ObjectKey, from: &Path, meta: &Meta) -> Result<()> {
+        meta.check()?;
         let bytes = fs::read(from).map_err(io_at(from))?;
         MemoryStore::store(&mut self.objects.lock().unwrap(), key, bytes, meta.clone());
         Ok(())
     }
 
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
+        meta.check()?;
         let bytes = fs::read(from).map_err(io_at(from))?;
         let mut objects = self.objects.lock().unwrap();
         let held = objects
@@ -727,6 +822,7 @@ impl Store for MemoryStore {
             let meta = Meta {
                 media_type: object.media_type,
                 cache_control: object.cache_control,
+                metadata: object.metadata,
             };
             MemoryStore::store(&mut objects, to, object.bytes, meta);
         }

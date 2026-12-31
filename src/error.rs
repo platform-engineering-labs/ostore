@@ -23,6 +23,10 @@ pub enum Error {
     /// written.
     #[error("access denied: {0}")]
     NoCredentials(String),
+    /// What is said of an object when it is written has a name or a value
+    /// that no store keeps as it is given. Holds what is wrong with it.
+    #[error("invalid metadata: {0}")]
+    InvalidMetadata(String),
     /// A store cannot do what was asked of it, whoever asks: a directory
     /// cannot hold an object that is named as a folder.
     #[error("{0}")]
@@ -44,6 +48,7 @@ impl Error {
             Error::InvalidKey(..) => "invalid-key",
             Error::AccessDenied(_) => "access-denied",
             Error::NoCredentials(_) => "no-credentials",
+            Error::InvalidMetadata(_) => "invalid-metadata",
             Error::Unsupported(_) => "unsupported",
             Error::Io(_) => "io",
         }

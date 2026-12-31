@@ -25,6 +25,7 @@ use aws_sdk_s3::{
     types::{CompletedMultipartUpload, CompletedPart},
 };
 use std::{
+    collections::{BTreeMap, HashMap},
     fmt,
     io::{self, Write},
     path::Path,
@@ -239,6 +240,7 @@ impl S3Store {
             .key(&object)
             .set_cache_control(meta.cache_control.clone())
             .set_content_type(meta.media_type.clone())
+            .set_metadata(said(meta))
             .send()
             .await
             .map_err(|error| failed(aws_sdk_s3::error::DisplayErrorContext(&error).to_string()))?;
@@ -343,6 +345,7 @@ impl S3Store {
             .create_multipart_upload()
             .bucket(&self.bucket)
             .key(&object)
+            .set_metadata(found.metadata().cloned())
             .set_cache_control(found.cache_control().map(str::to_string))
             .set_content_type(found.content_type().map(str::to_string))
             .send()
@@ -467,6 +470,12 @@ impl S3Store {
     }
 }
 
+/// What is said of an object besides, as S3 takes it: each name is sent as
+/// the header `x-amz-meta-<name>`, and S3 answers with the same.
+fn said(meta: &Meta) -> Option<HashMap<String, String>> {
+    (!meta.metadata.is_empty()).then(|| meta.metadata.clone().into_iter().collect())
+}
+
 /// `text` as it is written in a URL's path: every byte but letters, digits,
 /// `-`, `.`, `_`, `~` and `/` as `%` and two hexadecimal digits.
 fn encoded(text: &str) -> String {
@@ -553,28 +562,45 @@ impl Source for S3Store {
     }
 
     fn media_type(&self, key: &ObjectKey) -> Result<Option<String>> {
-        self.runtime.block_on(async {
-            let request = self
-                .client
-                .head_object()
-                .bucket(&self.bucket)
-                .key(self.key(key));
-            match request.send().await {
-                Ok(found) => Ok(found
-                    .content_type()
-                    .filter(|said| !said.is_empty())
-                    .map(str::to_string)),
-                Err(error) => {
-                    self.failed(key, error)?;
-                    Ok(None)
-                }
+        Ok(self.runtime.block_on(self.head(key))?.and_then(|found| {
+            found
+                .content_type()
+                .filter(|said| !said.is_empty())
+                .map(str::to_string)
+        }))
+    }
+
+    fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
+        // S3 gives each name without the `x-amz-meta-` it is sent with
+        Ok(self.runtime.block_on(self.head(key))?.map(|found| {
+            let said = found.metadata().cloned().unwrap_or_default();
+            said.into_iter().collect()
+        }))
+    }
+}
+
+impl S3Store {
+    /// What S3 has of the object under `key` besides its contents, if there
+    /// is one.
+    async fn head(&self, key: &ObjectKey) -> Result<Option<HeadObjectOutput>> {
+        let request = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(self.key(key));
+        match request.send().await {
+            Ok(found) => Ok(Some(found)),
+            Err(error) => {
+                self.failed(key, error)?;
+                Ok(None)
             }
-        })
+        }
     }
 }
 
 impl Store for S3Store {
     fn write(&self, key: &ObjectKey, from: &Path, meta: &Meta) -> Result<()> {
+        meta.check()?;
         self.writable()?;
         let size = std::fs::metadata(from).map_err(io_at(from))?.len();
         self.runtime.block_on(async {
@@ -591,6 +617,7 @@ impl Store for S3Store {
                 .key(self.key(key))
                 .set_cache_control(meta.cache_control.clone())
                 .set_content_type(meta.media_type.clone())
+                .set_metadata(said(meta))
                 .body(body);
             match request.send().await {
                 Ok(_) => Ok(()),
@@ -607,6 +634,7 @@ impl Store for S3Store {
     }
 
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
+        meta.check()?;
         self.writable()?;
         self.runtime.block_on(async {
             let body = ByteStream::from_path(from)
@@ -619,6 +647,7 @@ impl Store for S3Store {
                 .key(self.key(key))
                 .set_cache_control(meta.cache_control.clone())
                 .set_content_type(meta.media_type.clone())
+                .set_metadata(said(meta))
                 .body(body);
             let request = match when {
                 When::Absent => request.if_none_match("*"),
@@ -881,6 +910,54 @@ mod tests {
             Some("no-cache")
         );
 
+        // What is said of an object besides is its metadata in S3, under the
+        // names it was said under, and a copy has it.
+        let said = Meta::none()
+            .with("docker-content-digest", "sha256:0a1b2c")
+            .with("built-by", "a b");
+        let metadata = |key: &str| {
+            let found = store.runtime.block_on(async {
+                store
+                    .client
+                    .head_object()
+                    .bucket(&store.bucket)
+                    .key(store.key(key))
+                    .send()
+                    .await
+                    .unwrap()
+            });
+            let mut kept: Vec<(String, String)> = found
+                .metadata()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            kept.sort();
+            kept
+        };
+        let both = [
+            ("built-by".to_string(), "a b".to_string()),
+            (
+                "docker-content-digest".to_string(),
+                "sha256:0a1b2c".to_string(),
+            ),
+        ];
+        store.write(&k("m/said"), &file, &said).unwrap();
+        assert_eq!(metadata("m/said"), both);
+        assert!(metadata("a/none").is_empty());
+        assert!(store.copy(&k("m/said"), &k("m/copy")).unwrap());
+        assert_eq!(metadata("m/copy"), both);
+        assert_eq!(
+            store
+                .write_if(&k("m/if"), &file, &When::Absent, &said)
+                .unwrap(),
+            Wrote::Written
+        );
+        assert_eq!(metadata("m/if"), both);
+        for key in ["m/said", "m/copy", "m/if"] {
+            store.delete(&k(key)).unwrap();
+        }
+
         // an object that is named as a folder has what was said of it too
         let v2 = ObjectKey::folder("api/v2/").unwrap();
         store.write(&v2, &file, &asked).unwrap();
@@ -906,7 +983,9 @@ mod tests {
         // an object that is written in parts, and one that is copied in parts
         let big = dir.path().join("big");
         std::fs::write(&big, vec![7u8; (65 << 20) + 3]).unwrap();
+        let kept = kept.with("docker-content-digest", "sha256:0a1b2c");
         store.write(&k("a/big"), &big, &kept).unwrap();
+        assert_eq!(store.metadata(&k("a/big")).unwrap().unwrap(), kept.metadata);
         assert_eq!(
             cache_control(&store, "a/big").as_deref(),
             Some(NEVER_CHANGES)
@@ -929,6 +1008,7 @@ mod tests {
             cache_control(&store, "b/big").as_deref(),
             Some(NEVER_CHANGES)
         );
+        assert_eq!(store.metadata(&k("b/big")).unwrap().unwrap(), kept.metadata);
         assert_eq!(
             store.media_type(&k("b/big")).unwrap().as_deref(),
             Some("application/x-kept")
