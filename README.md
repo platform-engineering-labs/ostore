@@ -3,8 +3,6 @@
 Objects in S3, Google Cloud Storage, Azure Blob Storage, over HTTPS and on a filesystem, behind
 one interface. A Rust library.
 
-> **Status:** under active development, and not released yet. The API may still change.
-
 A store holds objects under keys. Every store does the same things the same way:
 
 - reads an object, whole or from an offset, and says its size and its media type;

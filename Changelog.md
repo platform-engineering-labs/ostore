@@ -3,7 +3,9 @@
 Notable changes to ostore, newest first. Versions follow [semantic versioning](https://semver.org); while
 the version is 0.x, a minor release may change the API.
 
-## Unreleased
+## v0.1.0 - 2026-12-31
+
+The first release.
 
 - **Stores:** `FsStore` in a directory and `MemoryStore` in memory, which are always there;
   `HttpSource` over HTTPS, `S3Store` in a bucket of S3, `GcsStore` in a bucket of Google Cloud
