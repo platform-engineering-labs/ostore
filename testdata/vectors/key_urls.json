@@ -1,0 +1,20 @@
+[
+{"name":"plain","key":"blobs/sha256/0a1b2c","expect":{"result":"ok","path":"blobs/sha256/0a1b2c"}},
+{"name":"the-slash-between-parts-stays","key":"a/b/c","expect":{"result":"ok","path":"a/b/c"}},
+{"name":"unreserved","key":"a/B-c.d_e~0","expect":{"result":"ok","path":"a/B-c.d_e~0"}},
+{"name":"a-colon","key":"blobs/sha256:0a1b2c","expect":{"result":"ok","path":"blobs/sha256:0a1b2c"}},
+{"name":"an-at","key":"a/app@1.0.0","expect":{"result":"ok","path":"a/app@1.0.0"}},
+{"name":"what-is-safe-in-a-part","key":"a/!$&'()*,;=","expect":{"result":"ok","path":"a/!$&'()*,;="}},
+{"name":"a-name-that-begins-with-a-dot","key":".marker","expect":{"result":"ok","path":".marker"}},
+{"name":"a-question-mark","key":"a/b?c","expect":{"result":"ok","path":"a/b%3Fc"}},
+{"name":"a-hash","key":"a/b#c","expect":{"result":"ok","path":"a/b%23c"}},
+{"name":"a-percent","key":"a/b%c","expect":{"result":"ok","path":"a/b%25c"}},
+{"name":"what-looks-encoded","key":"a/b%20c","expect":{"result":"ok","path":"a/b%2520c"}},
+{"name":"a-space","key":"a/b c","expect":{"result":"ok","path":"a/b%20c"}},
+{"name":"a-plus","key":"a/b+c","expect":{"result":"ok","path":"a/b%2Bc"}},
+{"name":"quotes-and-brackets","key":"a/\"<>[]","expect":{"result":"ok","path":"a/%22%3C%3E%5B%5D"}},
+{"name":"braces-and-the-rest","key":"a/^`{|}","expect":{"result":"ok","path":"a/%5E%60%7B%7C%7D"}},
+{"name":"a-tab","key":"a/b\tc","expect":{"result":"ok","path":"a/b%09c"}},
+{"name":"not-ascii","key":"café/日","expect":{"result":"ok","path":"caf%C3%A9/%E6%97%A5"}},
+{"name":"every-one-in-a-key","key":"a b/c+d?e#f%g:h","expect":{"result":"ok","path":"a%20b/c%2Bd%3Fe%23f%25g:h"}}
+]

@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    # a job that hangs is stopped, and is not left to run for six hours
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  lint:
+    runs-on: ubuntu-latest
+    # a job that hangs is stopped, and is not left to run for six hours
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # a directory and memory alone
+      - run: cargo clippy --all-targets -- -D warnings
+      # each store by itself: nothing is compiled for one that is not asked for
+      - run: cargo clippy --all-targets --features https -- -D warnings
+      - run: cargo clippy --all-targets --features s3 -- -D warnings
+      - run: cargo clippy --all-targets --features gcs -- -D warnings
+      - run: cargo clippy --all-targets --features azure -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # a job that hangs is stopped, and is not left to run for six hours
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # includes vectors_on_disk: the committed vectors are the ones the cases generate
+      - run: cargo test
+      # read over HTTP, from a server of the test's own
+      - run: cargo test --features https
+      # the buckets, for what does not reach one: their tests that do are below
+      - run: cargo test --all-features
+
+  audit:
+    runs-on: ubuntu-latest
+    # a job that hangs is stopped, and is not left to run for six hours
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  # Tests against real buckets. Each is run once a place to write to is named
+  # in a repository variable, and is skipped until then. Not run for pull
+  # requests: they use cloud credentials.
+
+  # Run once a bucket is named: the variable OSTORE_S3_TEST, as
+  # s3://bucket/path, and the role that may write to it, AWS_ROLE_ARN.
+  s3:
+    if: vars.OSTORE_S3_TEST != '' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # to be known to AWS through OIDC
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-west-2
+      - name: A store in the bucket
+        env:
+          OSTORE_S3_TEST: ${{ vars.OSTORE_S3_TEST }}
+        run: |
+          cargo test --features s3 --test s3 -- --ignored
+          cargo test --features s3 --lib -- --ignored
+
+  # Run once a bucket is named: the variable OSTORE_GCS_TEST, as
+  # gs://bucket/path.
+  gcs:
+    if: vars.OSTORE_GCS_TEST != '' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # to be known to Google through OIDC
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # No key is kept, and no service account is impersonated: the
+      # workflow's own identity, through workload identity federation, is
+      # what may write to the bucket.
+      - uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      - name: A store in the bucket
+        env:
+          OSTORE_GCS_TEST: ${{ vars.OSTORE_GCS_TEST }}
+        run: cargo test --features gcs --test gcs -- --ignored
+
+  # Run once a container is named: the variable OSTORE_AZURE_TEST, as
+  # az://account/container/path.
+  azure:
+    if: vars.OSTORE_AZURE_TEST != '' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # to be known to Azure through OIDC
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # No secret is kept: the workflow's own identity, as a federated
+      # credential of an application, is what may write to the container.
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: A store in the container
+        env:
+          OSTORE_AZURE_TEST: ${{ vars.OSTORE_AZURE_TEST }}
+        run: cargo test --features azure --test azure -- --ignored

@@ -1,0 +1,57 @@
+/// Everything this crate reports.
+///
+/// Each error has a code, [`Error::code`], which does not change. What is
+/// written of an error is for a person, and may.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// Where a store is said to be is not somewhere one can be: a URL of
+    /// another kind, one with a user, a query or a fragment in it, a bucket
+    /// that does not exist, or a kind of store this build was made without.
+    #[error("invalid store: {0}")]
+    InvalidStore(String),
+    /// Text is not the key of an object, or not what keys begin with. Holds
+    /// the text, and which of the two it was to be.
+    #[error("{0:?} is not a valid {1}")]
+    InvalidKey(String, &'static str),
+    /// A store refused what was asked of it: whoever asks may not, or has
+    /// credentials that cannot be used.
+    #[error("access denied: {0}")]
+    AccessDenied(String),
+    /// Something was asked of a store that needs credentials, and the
+    /// machine has none: a store that is read as anybody may read it is not
+    /// written.
+    #[error("access denied: {0}")]
+    NoCredentials(String),
+    /// Reading or writing failed. The message names what it was at: a file,
+    /// a directory, or the address of an object.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// The error's code: lowercase words joined by hyphens. It is the same
+    /// in every implementation, and does not change.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Error::InvalidStore(_) => "invalid-store",
+            Error::InvalidKey(..) => "invalid-key",
+            Error::AccessDenied(_) => "access-denied",
+            Error::NoCredentials(_) => "no-credentials",
+            Error::Io(_) => "io",
+        }
+    }
+}
+
+/// The error of a read or a write of `path` that failed: `error`, saying
+/// which path it was.
+pub(crate) fn io_at(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+    move |error| {
+        Error::Io(std::io::Error::new(
+            error.kind(),
+            format!("{}: {error}", path.display()),
+        ))
+    }
+}

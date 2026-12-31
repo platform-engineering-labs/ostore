@@ -1,0 +1,79 @@
+[package]
+name = "ostore"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Objects in S3, Google Cloud Storage, Azure Blob Storage, over HTTPS and on a filesystem, behind one interface"
+repository = "https://github.com/platform-engineering-labs/ostore"
+
+[features]
+# A store in a directory and a store in memory are always there. Nothing is
+# compiled for a store that is not asked for.
+default = []
+# Reading a store over HTTPS.
+https = ["dep:rustls-native-certs", "dep:ureq"]
+# A store in an S3 bucket. This brings AWS's own client, which is large and
+# runs on tokio, so it is not on unless it is asked for. A bucket's region is
+# asked of S3 over HTTPS.
+s3 = [
+    "https",
+    "dep:aws-config",
+    "dep:aws-credential-types",
+    "dep:aws-sdk-s3",
+    "dep:tokio",
+]
+# A store in a Google Cloud Storage bucket. This brings Google's own client,
+# which is large and runs on tokio, so it is not on unless it is asked for.
+gcs = [
+    "dep:google-cloud-storage",
+    "dep:google-cloud-auth",
+    "dep:google-cloud-gax",
+    "dep:serde_json",
+    "dep:tokio",
+]
+# A store in a container of Azure Blob Storage. This brings Microsoft's own
+# client, which is large and runs on tokio, so it is not on unless it is asked
+# for.
+azure = [
+    "dep:azure_storage_blob",
+    "dep:azure_identity",
+    "dep:azure_core",
+    "dep:futures-util",
+    "dep:serde_json",
+    "dep:tokio",
+]
+
+[dependencies]
+# The version of an object in a directory is the SHA-512 of its contents.
+sha2 = "0.11.3"
+# The file an object in a directory is written to before it takes its name.
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+serde_json = { version = "1.0.157", optional = true }
+# The HTTP client a store is read over HTTPS with. It follows no compression
+# and keeps no cookies: a store's objects are fetched as they are.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+# AWS's client for S3, with its whole chain of credentials: the environment,
+# profiles, SSO and roles.
+aws-config = { version = "1.15.0", features = ["behavior-version-latest"], optional = true }
+aws-sdk-s3 = { version = "1.166.0", optional = true }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "time"], optional = true }
+aws-credential-types = { version = "1.4.0", optional = true }
+# Google's client for Cloud Storage, with its whole chain of credentials: a
+# key file, what `gcloud` set up, a workload identity, and a machine's own.
+google-cloud-storage = { version = "1.23.0", optional = true }
+google-cloud-auth = { version = "1.20.0", optional = true }
+google-cloud-gax = { version = "1", optional = true }
+# Microsoft's client for Blob Storage, with its chain of credentials: a
+# service principal, a workload identity, a managed identity, and what
+# `az login` set up. Without what it has for Arrow, which nothing here uses.
+azure_storage_blob = { version = "1", default-features = false, features = ["tokio"], optional = true }
+azure_identity = { version = "1", optional = true }
+azure_core = { version = "1", optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+
+[dev-dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
