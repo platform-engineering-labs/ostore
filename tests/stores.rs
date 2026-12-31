@@ -309,7 +309,7 @@ fn a_store_in_a_directory() {
     let store = FsStore::new(&root);
     a_store(&store, dir.path());
     // the lock a writer takes is not an object
-    assert!(root.join("a/.ostore-lock").exists());
+    assert!(root.join("a/.lock").exists());
     // a file has no media type, and none is kept for one
     assert_eq!(store.media_type(&k("m/typed")).unwrap(), None);
     // nor is what else is said of it: an object has none, and where there
@@ -790,10 +790,10 @@ fn under_what_is_a_file_there_is_nothing() {
     }
 }
 
-/// What a directory keeps for itself is under names that begin `.ostore-`:
-/// the file its writers lock, and the file an object is written to before
-/// it takes its name. They are never objects, and no object is under such
-/// a name in a directory. Nor under `.lock`, which is what was locked once.
+/// What a directory keeps for itself: `.lock`, the file its writers lock,
+/// and the names that begin `.ostore-`, as the file an object is written to
+/// before it takes its name. They are never objects, and no object is under
+/// such a name in a directory.
 #[test]
 fn what_a_directory_keeps_for_itself_is_no_object() {
     let dir = tempfile::tempdir().unwrap();
@@ -809,13 +809,12 @@ fn what_a_directory_keeps_for_itself_is_no_object() {
             .unwrap(),
         Wrote::Written
     );
-    // the lock is under the name that is kept
-    assert!(root.join("a/.ostore-lock").is_file());
-    assert!(!root.join("a/.lock").exists());
+    // the file that writers lock is `.lock`, as it always was
+    assert!(root.join("a/.lock").is_file());
+    assert!(!root.join("a/.ostore-lock").exists());
 
-    // what a writer that was stopped left, and what was locked once
+    // what a writer that was stopped left
     std::fs::write(root.join("a/.ostore-tmp-Ab12Cd"), b"half").unwrap();
-    std::fs::write(root.join("a/.lock"), b"").unwrap();
     std::fs::create_dir_all(root.join(".ostore-kept/b")).unwrap();
     std::fs::write(root.join(".ostore-kept/b/c"), b"kept").unwrap();
     let listed: Vec<String> = store
@@ -861,7 +860,6 @@ fn what_a_directory_keeps_for_itself_is_no_object() {
         // and deleting one deletes nothing of the directory's own
         store.delete(&key).unwrap();
     }
-    assert!(root.join("a/.ostore-lock").is_file());
     assert!(root.join("a/.ostore-tmp-Ab12Cd").is_file());
     assert!(root.join(".ostore-kept/b/c").is_file());
     assert!(root.join("a/.lock").is_file());
@@ -956,4 +954,56 @@ fn an_empty_media_type_or_cache_control_is_none() {
     assert!(store.copy(&k("a/one"), &k("a/copy")).unwrap());
     assert_eq!(store.media_type(&k("a/copy")).unwrap(), None);
     assert_eq!(store.cache_control(&k("a/copy")), None);
+}
+
+/// A writer that holds the lock of a directory as writers always have, by
+/// locking the file `.lock` in it, keeps a write on a condition out until
+/// it lets the lock go: writers of an earlier version and of this one do
+/// not write over each other.
+#[test]
+fn a_writer_that_holds_the_lock_keeps_a_conditional_write_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+
+    // the lock, taken as it was before a store had this name for it
+    let at = root.join("a/.lock");
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&at)
+        .unwrap();
+    lock.lock().unwrap();
+
+    let wrote = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        let (root, file, wrote) = (&root, &file, &wrote);
+        scope.spawn(move || {
+            let store = FsStore::new(root);
+            let did = store.write_if(&k("a/one"), file, &When::Absent, &Meta::none());
+            *wrote.lock().unwrap() = Some(did.map_err(|error| error.to_string()));
+        });
+        // while the lock is held, nothing is written and nothing is answered
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let early = wrote.lock().unwrap().take();
+        let there = root.join("a/one").exists();
+        lock.unlock().unwrap();
+        assert_eq!(early, None, "a write was answered while the lock was held");
+        assert!(!there, "an object was written while the lock was held");
+    });
+    // and once it is let go, the write is made
+    assert_eq!(wrote.lock().unwrap().take(), Some(Ok(Wrote::Written)));
+    let store = FsStore::new(&root);
+    assert_eq!(store.size(&k("a/one")).unwrap(), Size::Known(8));
+    // the file that is locked is left where it was, and is no object
+    assert!(at.is_file());
+    assert_eq!(store.list(&p("")).unwrap().len(), 1);
+    // a write on no condition takes no lock, and is not kept out
+    let lock = std::fs::File::options().write(true).open(&at).unwrap();
+    lock.lock().unwrap();
+    store.write(&k("a/two"), &file, &Meta::none()).unwrap();
+    lock.unlock().unwrap();
 }

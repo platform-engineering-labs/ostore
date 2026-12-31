@@ -14,8 +14,8 @@ built on it depends on:
   it is asked for and stored nowhere.
 - **It writes an object on a condition:** only if there is none, or only if it is still the
   version that was read. In a directory this is done while a lock on the object's directory is
-  held, in a file named `.ostore-lock`, which is not an object. Reading takes no lock: an object is put
-  in place whole.
+  held, in a file named `.lock`, which is not an object. Reading takes no lock: an object is
+  put in place whole.
 
 That is what lets two writers change a store without a lock that both must hold: each reads an
 object and its version, and writes it back on the condition that it is still that version. The
@@ -260,20 +260,31 @@ server is read without saying who reads.
   hexadecimal digits.
 - **A directory keeps some names for itself:** a name that begins `.ostore-`, and the name
   `.lock`. A file or a directory of such a name is the store's own, and is never an object.
-  - `.ostore-lock` is the file that writers on a condition lock, one in each directory.
+  - `.lock` is the file that writers on a condition lock, one in each directory. It is the
+    name it has always been, so that every writer of a directory locks the same file, whichever
+    implementation it is and whichever version, and they may write to one directory at once.
   - `.ostore-tmp-` and six letters and digits is the file an object is written to before it
     takes its name. One that a writer left when it was stopped stays, and is no object.
-  - `.lock` is what writers locked once. A directory that has one from then has no object more
-    for it. It is not locked now: writers that lock `.lock` and writers that lock
-    `.ostore-lock` do not wait for each other, so a directory is written by the one or by the
-    other and not by both at once.
   - A key with a part that is such a name is a key all the same, and a bucket takes it. A
     directory cannot hold an object under it: there is none to read, its size and its metadata
     say that there is none, none is listed, and deleting one is no error and deletes nothing.
     Writing one, plainly or on a condition, and copying to one, is `unsupported`, as it is of
     an object that is named as a folder: the key is sound, and it is the store that cannot.
-- **A write on a condition** takes a lock on the file `.ostore-lock` in the object's
-  directory, checks the condition, and writes the object, before it lets the lock go.
+- **A write on a condition** takes a lock on the file `.lock` in the object's directory,
+  checks the condition, and writes the object, before it lets the lock go.
+  - The file is `.lock` in the directory the object's file is in: of the key `a/b/c`, the file
+    `a/b/.lock` under the store's root, and of a key of one part, `.lock` in the root. The
+    directory is made first if it is not there. The file is made if it is not there, empty, and
+    is opened to write without being emptied. Nothing is written to it, and it is left where
+    it is afterwards.
+  - The lock is the one `flock` gives with `LOCK_EX` on Unix, and `LockFileEx` with
+    `LOCKFILE_EXCLUSIVE_LOCK` on Windows: on the whole file, for one holder alone, and waited
+    for as long as another holds it. It is not the lock `fcntl` gives on a range of bytes,
+    which on Linux is another lock, and holders of the one do not keep out holders of the
+    other.
+  - It is held from before the condition is checked until the object has taken its name, or
+    until it is known that the condition does not hold, and is let go when the file is closed.
+  - A write on no condition, a copy and a delete take no lock.
 - **A copy** is a write of the bytes of the file that was found.
 - **A listing** walks the directory the prefix is in, and not the whole of the store. A file
   that has gone between being found and being looked at is passed over, and is no error.

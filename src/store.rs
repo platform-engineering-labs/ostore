@@ -373,22 +373,21 @@ macro_rules! held {
 
 held!(&S, Box<S>, std::rc::Rc<S>, std::sync::Arc<S>);
 
-/// What the name of each file that a directory keeps for itself begins
-/// with: the file its writers lock, and the file an object is written to
-/// before it takes its name. No object is under such a name in a directory.
+/// What the names that a directory keeps for itself begin with. No object
+/// is under such a name in a directory.
 const KEPT: &str = ".ostore-";
-/// The name of the file a directory's writers lock.
-const LOCK: &str = ".ostore-lock";
+/// The name of the file a directory's writers lock. It is the name it has
+/// always been, so that every writer of a directory locks the same file,
+/// whichever version of this it is, and none writes over another. It is
+/// kept for the directory too, and is never an object.
+const LOCK: &str = ".lock";
 /// What the name of the file an object is written to before it takes its
 /// name begins with.
 const STAGED: &str = ".ostore-tmp-";
-/// The name of the file that writers locked once. It is no object either,
-/// so that a directory that has one from then has no object more for it.
-const LOCKED_ONCE: &str = ".lock";
 
 /// Whether `name` is one a directory keeps for itself.
 fn kept(name: &str) -> bool {
-    name.starts_with(KEPT) || name == LOCKED_ONCE
+    name.starts_with(KEPT) || name == LOCK
 }
 
 /// Whether a directory can hold an object under `key`: not one that is
@@ -416,7 +415,8 @@ fn gone(error: &io::Error) -> bool {
 /// lock: an object is put in place whole, by renaming it.
 ///
 /// **The directory keeps some names for itself:** a file whose name begins
-/// `.ostore-` is its own, and so is one named `.lock`. A key with such a
+/// `.ostore-` is its own, and so is one named `.lock`, which is the file
+/// its writers lock. A key with such a
 /// part is one a bucket takes and a directory does not: there is no object
 /// under it, none is listed, and writing one is [`Error::Unsupported`].
 ///

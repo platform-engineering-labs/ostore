@@ -44,7 +44,8 @@ the version is 0.x, a minor release may change the API.
   say whether a tag is written as one. A server whose `ETag` is not an entity tag has no
   version.
 - **A directory keeps names for itself:** a name that begins `.ostore-`, and `.lock`. Writers
-  lock `.ostore-lock`, and an object is written to `.ostore-tmp-…` before it takes its name.
+  lock `.lock`, as they always have, so that writers of any version may write to one directory
+  at once, and an object is written to `.ostore-tmp-…` before it takes its name.
   No object is under such a name in a directory, none is listed, and writing one is
   `unsupported`. Under what is a file there is nothing, as in a bucket, and no error.
 - **An empty media type or `Cache-Control` is none.**
