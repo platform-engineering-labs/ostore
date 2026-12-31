@@ -1,0 +1,16 @@
+[
+{"name":"written-a-word","way":"written","given":"digest","expect":{"result":"ok","gives":"x-ms-meta-digest"}},
+{"name":"written-hyphens","way":"written","given":"docker-content-digest","expect":{"result":"ok","gives":"x-ms-meta-docker_content_digest"}},
+{"name":"written-digits","way":"written","given":"v2-part-10","expect":{"result":"ok","gives":"x-ms-meta-v2_part_10"}},
+{"name":"written-two-hyphens","way":"written","given":"a--b","expect":{"result":"ok","gives":"x-ms-meta-a__b"}},
+{"name":"written-a-hyphen-at-its-end","way":"written","given":"a-","expect":{"result":"ok","gives":"x-ms-meta-a_"}},
+{"name":"written-a-letter","way":"written","given":"a","expect":{"result":"ok","gives":"x-ms-meta-a"}},
+{"name":"read-a-word","way":"read","given":"x-ms-meta-digest","expect":{"result":"ok","gives":"digest"}},
+{"name":"read-underscores","way":"read","given":"x-ms-meta-docker_content_digest","expect":{"result":"ok","gives":"docker-content-digest"}},
+{"name":"read-two-underscores","way":"read","given":"x-ms-meta-a__b","expect":{"result":"ok","gives":"a--b"}},
+{"name":"read-an-underscore-at-its-end","way":"read","given":"x-ms-meta-a_","expect":{"result":"ok","gives":"a-"}},
+{"name":"read-upper-case","way":"read","given":"x-ms-meta-Docker_Content_Digest","expect":{"result":"ok","gives":"docker-content-digest"}},
+{"name":"read-a-header-in-upper-case","way":"read","given":"X-MS-META-DIGEST","expect":{"result":"ok","gives":"digest"}},
+{"name":"read-a-hyphen-of-another-writer","way":"read","given":"x-ms-meta-a-b","expect":{"result":"ok","gives":"a-b"}},
+{"name":"read-an-underscore-first","way":"read","given":"x-ms-meta-_a","expect":{"result":"ok","gives":"-a"}}
+]

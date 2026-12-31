@@ -5,6 +5,7 @@
 //! way.
 
 use crate::key::ObjectKey;
+use crate::location;
 use crate::store::{Got, Size, Source, Tag};
 use crate::{Error, Result};
 use std::{
@@ -15,6 +16,7 @@ use std::{
 };
 use ureq::{
     Agent,
+    config::RedirectAuthHeaders,
     http::{Response, StatusCode, header},
     tls::{Certificate, RootCerts, TlsConfig},
 };
@@ -149,61 +151,26 @@ impl HttpSource {
     /// machine alone, `localhost` and the loopback addresses, where there is
     /// nobody between to listen.
     pub fn new(url: &str, auth: HttpAuth) -> Result<HttpSource> {
-        // what is said of a URL is said without the user in it, which may be
-        // a secret
-        let shown = match url.split_once("://") {
-            Some((scheme, rest)) => match rest.split_once('/').map_or(rest, |(host, _)| host) {
-                host if host.contains('@') => {
-                    let after = &rest[host.rfind('@').unwrap_or(0) + 1..];
-                    format!("{scheme}://{after}")
-                }
-                _ => url.to_string(),
-            },
-            None => url.to_string(),
-        };
-        let bad = |why: &str| Error::InvalidStore(format!("{shown:?} {why}"));
-        let (scheme, rest) = url.split_once("://").ok_or_else(|| bad("is not a URL"))?;
-        let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
-        if authority.is_empty() {
-            return Err(bad("has no host"));
-        }
-        if authority.contains('@') {
-            return Err(bad(
-                "contains user information: credentials cannot be given in a URL",
-            ));
-        }
-        if rest.contains(['?', '#']) {
-            return Err(bad("must not contain a query or fragment"));
-        }
-        if url.chars().any(|c| c.is_control() || c == ' ') {
-            return Err(bad("must not contain spaces or control characters"));
-        }
-        let host = match authority.strip_prefix('[') {
-            Some(v6) => v6.split(']').next().unwrap_or_default(),
-            None => authority
-                .rsplit_once(':')
-                .map_or(authority, |(host, _)| host),
-        };
-        match scheme {
-            "https" => {}
-            "http" if matches!(host, "localhost" | "127.0.0.1" | "::1") => {}
-            "http" => {
-                return Err(bad("must use https: http is allowed only for localhost"));
-            }
-            _ => return Err(bad("is not an https URL")),
-        }
+        let (root, verified) = location::https(url)?;
         // The machine's certificates are read only where a server is to be
         // verified against them: a server of this machine's own, over http,
         // is not, and reading them asks the system, which on a Mac is the
         // keychain and can be slow to answer.
-        let tls = match scheme {
-            "https" => TlsConfig::builder().root_certs(roots()).build(),
-            _ => TlsConfig::builder().build(),
+        let tls = match verified {
+            true => TlsConfig::builder().root_certs(roots()).build(),
+            false => TlsConfig::builder().build(),
         };
         let agent = Agent::config_builder()
             // a status is looked at here, and is not an error of the client's
             .http_status_as_error(false)
-            .https_only(scheme == "https")
+            // from https, a server is followed to https alone
+            .https_only(verified)
+            // A server is followed where it sends a reader on, ten times at
+            // most, and what says who the reader is is said to the server
+            // that was asked and to no other: not on any request that
+            // follows where a server sent it.
+            .max_redirects(10)
+            .redirect_auth_headers(RedirectAuthHeaders::Never)
             .tls_config(tls)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -211,11 +178,7 @@ impl HttpSource {
             .user_agent(concat!("ostore/", env!("CARGO_PKG_VERSION")))
             .build()
             .new_agent();
-        Ok(HttpSource {
-            root: url.trim_end_matches('/').to_string(),
-            auth,
-            agent,
-        })
+        Ok(HttpSource { root, auth, agent })
     }
 
     fn url(&self, key: &ObjectKey) -> String {
@@ -241,7 +204,9 @@ impl HttpSource {
         if let Some(auth) = self.auth.header() {
             request = request.header(header::AUTHORIZATION, auth);
         }
-        if let Some(tag) = known {
+        // A tag that a server could not have given is none the object is,
+        // and it is read: a server reads `*` as any object at all.
+        if let Some(tag) = known.filter(|tag| tag.is_entity_tag()) {
             request = request.header(header::IF_NONE_MATCH, &tag.0);
         }
         if let Some(offset) = from {
@@ -349,8 +314,10 @@ impl Source for HttpSource {
             .headers()
             .get(header::ETAG)
             .and_then(|tag| tag.to_str().ok())
-            .filter(|tag| !tag.is_empty())
-            .map(|tag| Tag(tag.to_string()));
+            .map(|tag| Tag(tag.trim().to_string()))
+            // what is not written as an entity tag is tells no version from
+            // the next, and is none
+            .filter(Tag::is_entity_tag);
         HttpSource::copy(response, 0, to)?;
         Ok(Got::Found(tag))
     }
@@ -384,26 +351,40 @@ impl Source for HttpSource {
     /// which kind of bucket is behind a server is not known. A name is in
     /// lower case, as a header's is read. In a name from `x-ms-meta-`, each
     /// `_` is a `-`: that is how a store in Blob Storage writes a `-`. A
-    /// name that more than one of them has is given once, with the value of
-    /// the first above that has it. What serves a bucket may leave these
+    /// name that more than one header gives is given once: with the value
+    /// of the first above that has it, and among headers that begin the
+    /// same, of the one whose name is first as bytes. Of a header that is
+    /// sent twice, the first value is taken. A value that is not printable
+    /// ASCII is passed over, and the spaces around one are left off. What serves a bucket may leave these
     /// headers out, and then there is none.
     fn metadata(&self, key: &ObjectKey) -> Result<Option<BTreeMap<String, String>>> {
         Ok(self.ask(true, key, None, None)?.map(|response| {
             let mut kept = BTreeMap::new();
             for begins in ["x-amz-meta-", "x-goog-meta-", "x-ms-meta-"] {
-                for (name, value) in response.headers() {
-                    let Some(name) = name.as_str().strip_prefix(begins) else {
-                        continue;
-                    };
-                    let Ok(value) = value.to_str() else {
-                        continue;
-                    };
+                // The headers are taken in the order of their names, and not
+                // in the order they were sent in, which not every client
+                // of HTTP keeps: so the one that wins is the same everywhere.
+                let mut headers: Vec<&str> = response
+                    .headers()
+                    .keys()
+                    .map(|name| name.as_str())
+                    .filter(|name| name.starts_with(begins))
+                    .collect();
+                headers.sort_unstable();
+                for header in headers {
                     let name = match begins {
-                        "x-ms-meta-" => name.replace('_', "-"),
-                        _ => name.to_string(),
+                        "x-ms-meta-" => header[begins.len()..].replace('_', "-"),
+                        _ => header[begins.len()..].to_string(),
+                    };
+                    // of a header that is sent twice, the first is taken
+                    let value = response.headers().get(header);
+                    // a value that is not text is passed over
+                    let Some(Ok(value)) = value.map(|value| value.to_str()) else {
+                        continue;
                     };
                     if !name.is_empty() {
-                        kept.entry(name).or_insert_with(|| value.trim().to_string());
+                        let value = value.trim_matches([' ', '\t']).to_string();
+                        kept.entry(name).or_insert(value);
                     }
                 }
             }

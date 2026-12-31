@@ -13,8 +13,9 @@
 //! tokio's `spawn_blocking`.
 
 use crate::key::{ObjectKey, Prefix};
+use crate::location::{self, shown};
 use crate::store::{Got, Meta, Object, Size, Source, Store, Tag, When, Wrote};
-use crate::{Error, Result, error::io_at, open::shown};
+use crate::{Error, Result, error::io_at};
 use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_s3::{
     Client,
@@ -106,33 +107,10 @@ impl S3Store {
     /// - [`Error::AccessDenied`] if the machine has credentials that cannot
     ///   be used: ones that have run out are not taken for none.
     pub fn new(url: &str, credentials: S3Credentials) -> Result<S3Store> {
-        // what is said of a URL is said without the user in it, which may be
-        // a secret
+        let (bucket, prefix) = location::bucket(url, "s3")?;
+        let bucket = bucket.as_str();
         let shown = shown(url);
-        let (_, after) = url.split_once("://").unwrap_or(("", url));
-        let authority = after
-            .split_once('/')
-            .map_or(after, |(authority, _)| authority);
         let bad = |why: &str| Error::InvalidStore(format!("{shown:?} {why}"));
-        let rest = url
-            .strip_prefix("s3://")
-            .ok_or_else(|| bad("is not an s3 URL"))?;
-        if authority.contains('@')
-            || rest.contains(['?', '#'])
-            || rest.chars().any(|c| c.is_control() || c == ' ')
-        {
-            return Err(bad(
-                "must not contain user information, a query, a fragment, spaces or control \
-                 characters",
-            ));
-        }
-        let (bucket, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if bucket.is_empty() {
-            return Err(bad("has no bucket"));
-        }
-        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        let prefix = parts.iter().map(|part| format!("{part}/")).collect();
-
         let region = region_of(bucket).map_err(|why| bad(&why))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -238,8 +216,8 @@ impl S3Store {
             .create_multipart_upload()
             .bucket(&self.bucket)
             .key(&object)
-            .set_cache_control(meta.cache_control.clone())
-            .set_content_type(meta.media_type.clone())
+            .set_cache_control(meta.cache())
+            .set_content_type(meta.media())
             .set_metadata(said(meta))
             .send()
             .await
@@ -435,7 +413,9 @@ impl S3Store {
             .get_object()
             .bucket(&self.bucket)
             .key(self.key(key));
-        if let Some(tag) = known {
+        // a tag that S3 could not have given is none the object is: it is
+        // read
+        if let Some(tag) = known.filter(|tag| tag.is_entity_tag()) {
             request = request.if_none_match(&tag.0);
         }
         if let Some(offset) = from {
@@ -615,8 +595,8 @@ impl Store for S3Store {
                 .put_object()
                 .bucket(&self.bucket)
                 .key(self.key(key))
-                .set_cache_control(meta.cache_control.clone())
-                .set_content_type(meta.media_type.clone())
+                .set_cache_control(meta.cache())
+                .set_content_type(meta.media())
                 .set_metadata(said(meta))
                 .body(body);
             match request.send().await {
@@ -636,6 +616,11 @@ impl Store for S3Store {
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
         meta.check()?;
         self.writable()?;
+        // A tag that S3 could not have given is one the object is not, and
+        // S3 is not asked: it reads `*` as any object at all.
+        if matches!(when, When::Is(tag) if !tag.is_entity_tag()) {
+            return Ok(Wrote::Conflict);
+        }
         self.runtime.block_on(async {
             let body = ByteStream::from_path(from)
                 .await
@@ -645,8 +630,8 @@ impl Store for S3Store {
                 .put_object()
                 .bucket(&self.bucket)
                 .key(self.key(key))
-                .set_cache_control(meta.cache_control.clone())
-                .set_content_type(meta.media_type.clone())
+                .set_cache_control(meta.cache())
+                .set_content_type(meta.media())
                 .set_metadata(said(meta))
                 .body(body);
             let request = match when {
@@ -976,6 +961,19 @@ mod tests {
         );
         assert!(store.copy(&k("a/none"), &k("b/none")).unwrap());
         assert_eq!(cache_control(&store, "b/none"), None);
+        // an empty media type and an empty `Cache-Control` are none: S3 is
+        // told neither, and has what it has for an object with none
+        let mut empty = Meta::none();
+        empty.media_type = Some(String::new());
+        empty.cache_control = Some(String::new());
+        store.write(&k("a/empty"), &file, &empty).unwrap();
+        assert_eq!(cache_control(&store, "a/empty"), None);
+        assert_eq!(
+            store.media_type(&k("a/empty")).unwrap(),
+            store.media_type(&k("a/none")).unwrap()
+        );
+        store.delete(&k("a/empty")).unwrap();
+
         // an object that is written again with none has none
         store.write(&k("a/kept"), &file, &Meta::none()).unwrap();
         assert_eq!(cache_control(&store, "a/kept"), None);

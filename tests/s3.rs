@@ -592,3 +592,55 @@ fn without_credentials_a_bucket_is_read_as_anybody_may_and_not_written() {
         "no-credentials"
     );
 }
+
+/// A tag that S3 could not have given is one the object is not: nothing is
+/// written on the condition that the object is it, and an object is not
+/// taken to be unchanged because of it. `*` is what S3 reads as any object
+/// at all, and no tag as no condition.
+#[test]
+#[ignore = "reaches S3"]
+fn a_tag_the_bucket_could_not_have_given_is_one_the_object_is_not() {
+    let store = store("tags");
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"second").unwrap();
+    store.write(&k("a/one"), &first, &Meta::none()).unwrap();
+
+    for tag in [
+        "",
+        "*",
+        "W/*",
+        "etag",
+        "\"unfinished",
+        "\"a\"b\"",
+        " ",
+        "\"a b\"",
+    ] {
+        let tag = Tag(tag.to_string());
+        for key in ["a/one", "a/none"] {
+            assert_eq!(
+                store
+                    .write_if(&k(key), &second, &When::Is(tag.clone()), &Meta::none())
+                    .unwrap(),
+                Wrote::Conflict,
+                "{tag:?} {key}"
+            );
+        }
+        let mut out = Vec::new();
+        let got = store
+            .read_versioned(&k("a/one"), Some(&tag), &mut out)
+            .unwrap();
+        assert!(matches!(got, Got::Found(Some(_))), "{tag:?}: {got:?}");
+        assert_eq!(out, b"first", "{tag:?}");
+        assert_eq!(
+            store
+                .read_versioned(&k("a/none"), Some(&tag), &mut out)
+                .unwrap(),
+            Got::Missing,
+            "{tag:?}"
+        );
+    }
+    assert_eq!(store.size(&k("a/none")).unwrap(), Size::Missing);
+    empty(&store);
+}

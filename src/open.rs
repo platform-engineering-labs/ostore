@@ -6,80 +6,14 @@
 //! without saying who reads. A store with credentials that are given is made
 //! with its own type.
 
+use crate::location::{Location, locate, shown};
 use crate::{Error, FsStore, Result, Source, Store};
-
-/// What is said of a URL: the URL without the user in it, which may be a
-/// secret. The user is what is before an `@` in what names the host, and an
-/// `@` in the path is part of the path.
-pub(crate) fn shown(url: &str) -> String {
-    let (scheme, after) = url.split_once("://").unwrap_or(("", url));
-    let (authority, path) = match after.find('/') {
-        Some(at) => after.split_at(at),
-        None => (after, ""),
-    };
-    match authority.rsplit_once('@') {
-        Some((_, host)) if !scheme.is_empty() => format!("{scheme}://{host}{path}"),
-        Some((_, host)) => format!("{host}{path}"),
-        None => url.to_string(),
-    }
-}
-
-/// What a URL names.
-enum Named<'a> {
-    /// A directory, by its path.
-    Directory(&'a str),
-    /// A store of another kind, by its scheme.
-    Scheme(&'a str),
-}
-
-fn named(url: &str) -> Result<Named<'_>> {
-    let bad = |why: &str| Error::InvalidStore(format!("{:?} {why}", shown(url)));
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return match url.is_empty() {
-            true => Err(bad("is neither a path nor a URL")),
-            false => Ok(Named::Directory(url)),
-        };
-    };
-    if scheme != "file" {
-        return Ok(Named::Scheme(scheme));
-    }
-    let (authority, path) = match rest.find('/') {
-        Some(at) => rest.split_at(at),
-        None => (rest, ""),
-    };
-    if authority.contains('@') {
-        return Err(bad(
-            "contains user information: credentials cannot be given in a URI",
-        ));
-    }
-    if rest.contains(['?', '#']) {
-        return Err(bad("must not contain a query or fragment"));
-    }
-    if url.chars().any(|c| c.is_control() || c == ' ') {
-        return Err(bad("must not contain spaces or control characters"));
-    }
-    if !matches!(authority, "" | "localhost") {
-        return Err(bad("refers to another host: a file URI must be local"));
-    }
-    if path.is_empty() {
-        return Err(bad("has no path"));
-    }
-    Ok(Named::Directory(path))
-}
 
 /// A store of a kind this build was made without.
 #[cfg(not(all(feature = "https", feature = "s3", feature = "gcs", feature = "azure")))]
 fn lacks(url: &str, kind: &str, feature: &str) -> Error {
     Error::InvalidStore(format!(
         "{} is {kind} address, but this build lacks the `{feature}` feature",
-        shown(url)
-    ))
-}
-
-/// A URL of no kind of store there is.
-fn unsupported(url: &str) -> Error {
-    Error::InvalidStore(format!(
-        "{:?} is not a file, https, s3, gs or az URI",
         shown(url)
     ))
 }
@@ -103,13 +37,13 @@ fn unsupported(url: &str) -> Error {
 /// for a kind of store this build was made without: the error names the
 /// feature. And what making a store of that kind gives.
 pub fn open(url: &str) -> Result<Box<dyn Store>> {
-    match named(url)? {
-        Named::Directory(path) => Ok(Box::new(FsStore::new(path))),
-        Named::Scheme("https" | "http") => Err(Error::InvalidStore(format!(
+    match locate(url)? {
+        Location::Directory { path } => Ok(Box::new(FsStore::new(path))),
+        Location::Https { .. } => Err(Error::InvalidStore(format!(
             "{:?} is read over HTTPS, and is not written: it is opened as a source",
             shown(url)
         ))),
-        Named::Scheme(scheme) => bucket(url, scheme),
+        _ => bucket(url),
     }
 }
 
@@ -122,23 +56,23 @@ pub fn open(url: &str) -> Result<Box<dyn Store>> {
 ///
 /// As [`open`], but for `https://`.
 pub fn open_source(url: &str) -> Result<Box<dyn Source>> {
-    match named(url)? {
-        Named::Directory(path) => Ok(Box::new(FsStore::new(path))),
+    match locate(url)? {
+        Location::Directory { path } => Ok(Box::new(FsStore::new(path))),
         #[cfg(feature = "https")]
-        Named::Scheme("https" | "http") => Ok(Box::new(crate::HttpSource::new(
+        Location::Https { .. } => Ok(Box::new(crate::HttpSource::new(
             url,
             crate::HttpAuth::None,
         )?)),
         #[cfg(not(feature = "https"))]
-        Named::Scheme("https" | "http") => Err(lacks(url, "an HTTPS", "https")),
+        Location::Https { .. } => Err(lacks(url, "an HTTPS", "https")),
         // a store that is written is one that is read
-        Named::Scheme(scheme) => Ok(bucket(url, scheme)?),
+        _ => Ok(bucket(url)?),
     }
 }
 
-/// The bucket `url` names, whose scheme is `scheme`.
-fn bucket(url: &str, scheme: &str) -> Result<Box<dyn Store>> {
-    match scheme {
+/// The bucket `url` names, which is where a store can be.
+fn bucket(url: &str) -> Result<Box<dyn Store>> {
+    match url.split_once("://").map_or("", |(scheme, _)| scheme) {
         #[cfg(feature = "s3")]
         "s3" => Ok(Box::new(crate::S3Store::new(
             url,
@@ -160,19 +94,9 @@ fn bucket(url: &str, scheme: &str) -> Result<Box<dyn Store>> {
         )?)),
         #[cfg(not(feature = "azure"))]
         "az" => Err(lacks(url, "an Azure Blob Storage", "azure")),
-        _ => Err(unsupported(url)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shown;
-
-    #[test]
-    fn a_user_in_a_url_is_not_said_back() {
-        assert_eq!(shown("s3://KEY:SECRET@bucket/a/b"), "s3://bucket/a/b");
-        assert_eq!(shown("s3://bucket/a@b"), "s3://bucket/a@b");
-        assert_eq!(shown("SECRET@bucket/a"), "bucket/a");
-        assert_eq!(shown("/srv/objects"), "/srv/objects");
+        _ => Err(Error::InvalidStore(format!(
+            "{:?} is not a file, https, s3, gs or az URI",
+            shown(url)
+        ))),
     }
 }

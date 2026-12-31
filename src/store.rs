@@ -29,6 +29,42 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Tag(pub String);
 
+impl Tag {
+    /// Whether it is written as an entity tag is, which is the version that
+    /// S3, Blob Storage and a server give: `"…"`, or `W/"…"`, with nothing
+    /// between the quotes but ASCII from `!` to `~` that is not `"`.
+    ///
+    /// A tag that is not, such a store could not have given: `*`, which a
+    /// server reads as any version at all, and an empty one, which it reads
+    /// as no condition, are not tags.
+    pub fn is_entity_tag(&self) -> bool {
+        let quoted = self.0.strip_prefix("W/").unwrap_or(&self.0);
+        quoted.len() >= 2
+            && quoted.starts_with('"')
+            && quoted.ends_with('"')
+            && quoted[1..quoted.len() - 1]
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b) && b != b'"')
+    }
+
+    /// The generation it is, if it is written as one is, which is the
+    /// version that Cloud Storage gives: a number above zero, in decimal
+    /// digits alone, with no sign and no zero before it, and no more than
+    /// 9223372036854775807.
+    ///
+    /// A tag that is not, Cloud Storage could not have given: `0` is what
+    /// it reads as there being no object.
+    pub fn generation(&self) -> Option<i64> {
+        let digits = !self.0.is_empty()
+            && !self.0.starts_with('0')
+            && self.0.bytes().all(|b| b.is_ascii_digit());
+        match digits {
+            true => self.0.parse().ok(),
+            false => None,
+        }
+    }
+}
+
 impl std::fmt::Display for Tag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -84,12 +120,14 @@ pub struct Meta {
     /// What kind of thing the object is, as a media type:
     /// `application/json`. A bucket keeps it as the object's `Content-Type`,
     /// and whatever serves the bucket answers with it.
+    ///
+    /// An empty one is the same as none: nothing is said to the store.
     pub media_type: Option<String>,
     /// How long whatever serves the object may keep it, as a
     /// `Cache-Control`: `no-cache`. A bucket keeps it as the object's
     /// `Cache-Control`, and whatever serves the bucket answers with it.
     /// With none, none is set, and the bucket does as it does for an object
-    /// that has none.
+    /// that has none. An empty one is the same as none.
     pub cache_control: Option<String>,
     /// What whoever writes the object says of it besides: names and their
     /// values, which a bucket keeps with the object and whatever serves the
@@ -114,18 +152,31 @@ impl Meta {
         Meta::default()
     }
 
-    /// The object is of the media type `media_type`.
+    /// The object is of the media type `media_type`. An empty one is none.
     pub fn of(media_type: impl Into<String>) -> Meta {
         Meta {
-            media_type: Some(media_type.into()),
+            media_type: Some(media_type.into()).filter(|said| !said.is_empty()),
             ..Meta::default()
         }
     }
 
-    /// The same, with the `Cache-Control` `value`:
+    /// The media type that is said, where one is: an empty one is none, and
+    /// no store is given it.
+    pub(crate) fn media(&self) -> Option<String> {
+        self.media_type.clone().filter(|said| !said.is_empty())
+    }
+
+    /// The `Cache-Control` that is said, where one is: an empty one is
+    /// none, and no store is given it.
+    pub(crate) fn cache(&self) -> Option<String> {
+        self.cache_control.clone().filter(|said| !said.is_empty())
+    }
+
+    /// The same, with the `Cache-Control` `value`, where an empty one is
+    /// none:
     /// `Meta::of("application/json").cache_control("no-cache")`.
     pub fn cache_control(mut self, value: impl Into<String>) -> Meta {
-        self.cache_control = Some(value.into());
+        self.cache_control = Some(value.into()).filter(|said| !said.is_empty());
         self
     }
 
@@ -322,8 +373,40 @@ macro_rules! held {
 
 held!(&S, Box<S>, std::rc::Rc<S>, std::sync::Arc<S>);
 
-/// The name of the file a directory's writers lock. It is never an object.
-const LOCK: &str = ".lock";
+/// What the name of each file that a directory keeps for itself begins
+/// with: the file its writers lock, and the file an object is written to
+/// before it takes its name. No object is under such a name in a directory.
+const KEPT: &str = ".ostore-";
+/// The name of the file a directory's writers lock.
+const LOCK: &str = ".ostore-lock";
+/// What the name of the file an object is written to before it takes its
+/// name begins with.
+const STAGED: &str = ".ostore-tmp-";
+/// The name of the file that writers locked once. It is no object either,
+/// so that a directory that has one from then has no object more for it.
+const LOCKED_ONCE: &str = ".lock";
+
+/// Whether `name` is one a directory keeps for itself.
+fn kept(name: &str) -> bool {
+    name.starts_with(KEPT) || name == LOCKED_ONCE
+}
+
+/// Whether a directory can hold an object under `key`: not one that is
+/// named as a folder, and not one with a part that the directory keeps for
+/// itself.
+fn holds(key: &ObjectKey) -> bool {
+    !key.is_folder() && !key.split('/').any(kept)
+}
+
+/// Whether `error` is that there is nothing under a path: nothing of that
+/// name, or a file where the path has a directory. A bucket has no object
+/// under such a key, and so a directory has none.
+fn gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
 
 /// A store in a directory.
 ///
@@ -331,6 +414,11 @@ const LOCK: &str = ".lock";
 /// it is written while a lock on its directory is held, so that the
 /// condition it is written on holds when it is written. Reading takes no
 /// lock: an object is put in place whole, by renaming it.
+///
+/// **The directory keeps some names for itself:** a file whose name begins
+/// `.ostore-` is its own, and so is one named `.lock`. A key with such a
+/// part is one a bucket takes and a directory does not: there is no object
+/// under it, none is listed, and writing one is [`Error::Unsupported`].
 ///
 /// **An object that is named as a folder cannot be held:** its name is a
 /// directory's here. There is none to read, and writing one is
@@ -359,19 +447,27 @@ impl FsStore {
         self.root.join(key.as_str())
     }
 
-    /// What writing an object that is named as a folder is.
-    fn no_folders(&self, key: &ObjectKey) -> Error {
-        Error::Unsupported(format!(
-            "{}: a directory cannot hold an object that is named as a folder",
+    /// What writing an object under `key` is, where a directory cannot
+    /// hold one under it.
+    fn refuses(&self, key: &ObjectKey) -> Option<Error> {
+        let why = match key.is_folder() {
+            true => "a directory cannot hold an object that is named as a folder",
+            false if !holds(key) => {
+                "a directory keeps the names that begin `.ostore-`, and `.lock`, for itself"
+            }
+            false => return None,
+        };
+        Some(Error::Unsupported(format!(
+            "{}: {why}",
             self.path(key).display()
-        ))
+        )))
     }
 
     /// The version of the file at `path`, if there is one.
     fn tag(path: &Path) -> Result<Option<Tag>> {
         match File::open(path) {
             Ok(file) => Ok(Some(tag_of(file).map_err(io_at(path))?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if gone(&error) => Ok(None),
             Err(error) => Err(io_at(path)(error)),
         }
     }
@@ -406,7 +502,11 @@ impl FsStore {
 
     /// Put a copy of what `source` holds at `path`, whole or not at all.
     fn place_file(mut source: File, path: &Path, dir: &Path) -> Result<()> {
-        let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(io_at(dir))?;
+        // under a name the directory keeps for itself, which is never listed
+        let mut staged = tempfile::Builder::new()
+            .prefix(STAGED)
+            .tempfile_in(dir)
+            .map_err(io_at(dir))?;
         io::copy(&mut source, &mut staged).map_err(io_at(path))?;
         staged.as_file().sync_all().map_err(io_at(path))?;
         #[cfg(unix)]
@@ -424,7 +524,7 @@ impl FsStore {
 
 impl Source for FsStore {
     fn read(&self, key: &ObjectKey, to: &mut dyn Write) -> Result<bool> {
-        if key.is_folder() {
+        if !holds(key) {
             return Ok(false);
         }
         let path = self.path(key);
@@ -433,13 +533,13 @@ impl Source for FsStore {
                 io::copy(&mut file, to).map_err(io_at(&path))?;
                 Ok(true)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if gone(&error) => Ok(false),
             Err(error) => Err(io_at(&path)(error)),
         }
     }
 
     fn read_from(&self, key: &ObjectKey, offset: u64, to: &mut dyn Write) -> Result<bool> {
-        if key.is_folder() {
+        if !holds(key) {
             return Ok(false);
         }
         let path = self.path(key);
@@ -454,7 +554,7 @@ impl Source for FsStore {
                 }
                 Ok(true)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) if gone(&error) => Ok(false),
             Err(error) => Err(io_at(&path)(error)),
         }
     }
@@ -466,13 +566,13 @@ impl Source for FsStore {
         to: &mut dyn Write,
     ) -> Result<Got> {
         // a name that is a directory's is no object's
-        if key.is_folder() {
+        if !holds(key) {
             return Ok(Got::Missing);
         }
         let path = self.path(key);
         let mut file = match File::open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Got::Missing),
+            Err(error) if gone(&error) => return Ok(Got::Missing),
             Err(error) => return Err(io_at(&path)(error)),
         };
         // The file that was opened is read twice, whatever is put under its
@@ -487,14 +587,14 @@ impl Source for FsStore {
     }
 
     fn size(&self, key: &ObjectKey) -> Result<Size> {
-        if key.is_folder() {
+        if !holds(key) {
             return Ok(Size::Missing);
         }
         let path = self.path(key);
         match fs::metadata(&path) {
             Ok(found) if found.is_file() => Ok(Size::Known(found.len())),
             Ok(_) => Ok(Size::Missing),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Size::Missing),
+            Err(error) if gone(&error) => Ok(Size::Missing),
             Err(error) => Err(io_at(&path)(error)),
         }
     }
@@ -517,8 +617,8 @@ impl Store for FsStore {
     fn write(&self, key: &ObjectKey, from: &Path, meta: &Meta) -> Result<()> {
         // what no store keeps is refused here too, though none of it is kept
         meta.check()?;
-        if key.is_folder() {
-            return Err(self.no_folders(key));
+        if let Some(refused) = self.refuses(key) {
+            return Err(refused);
         }
         let path = self.path(key);
         let dir = path.parent().unwrap_or(&self.root);
@@ -528,8 +628,8 @@ impl Store for FsStore {
 
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
         meta.check()?;
-        if key.is_folder() {
-            return Err(self.no_folders(key));
+        if let Some(refused) = self.refuses(key) {
+            return Err(refused);
         }
         let path = self.path(key);
         let dir = path.parent().unwrap_or(&self.root);
@@ -558,17 +658,17 @@ impl Store for FsStore {
     }
 
     fn copy(&self, from: &ObjectKey, to: &ObjectKey) -> Result<bool> {
-        if to.is_folder() {
-            return Err(self.no_folders(to));
+        if let Some(refused) = self.refuses(to) {
+            return Err(refused);
         }
-        if from.is_folder() {
+        if !holds(from) {
             return Ok(false);
         }
         let source = self.path(from);
         match fs::metadata(&source) {
             Ok(found) if found.is_file() => {}
             Ok(_) => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if gone(&error) => return Ok(false),
             Err(error) => return Err(io_at(&source)(error)),
         }
         if from == to {
@@ -578,7 +678,7 @@ impl Store for FsStore {
         // its name meanwhile: one that has gone by now was not there.
         let file = match File::open(&source) {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if gone(&error) => return Ok(false),
             Err(error) => return Err(io_at(&source)(error)),
         };
         let path = self.path(to);
@@ -591,13 +691,13 @@ impl Store for FsStore {
     fn delete(&self, key: &ObjectKey) -> Result<()> {
         // there is none to delete, and the directory of that name is not
         // an object
-        if key.is_folder() {
+        if !holds(key) {
             return Ok(());
         }
         let path = self.path(key);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) if gone(&error) => Ok(()),
             Err(error) => Err(io_at(&path)(error)),
         }
     }
@@ -606,7 +706,7 @@ impl Store for FsStore {
         fn walk(dir: &Path, key: &str, found: &mut Vec<Object>) -> Result<()> {
             let entries = match fs::read_dir(dir) {
                 Ok(entries) => entries,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) if gone(&error) => return Ok(()),
                 Err(error) => return Err(io_at(dir)(error)),
             };
             for entry in entries {
@@ -615,15 +715,29 @@ impl Store for FsStore {
                 let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
                 };
+                // what the directory keeps for itself is no object
+                if kept(&name) {
+                    continue;
+                }
                 let key = match key.is_empty() {
                     true => name.clone(),
                     false => format!("{key}/{name}"),
                 };
-                let kind = entry.file_type().map_err(io_at(&path))?;
+                // A file that has gone since it was found is not there:
+                // it is passed over, and is no error.
+                let kind = match entry.file_type() {
+                    Ok(kind) => kind,
+                    Err(error) if gone(&error) => continue,
+                    Err(error) => return Err(io_at(&path)(error)),
+                };
                 if kind.is_dir() {
                     walk(&path, &key, found)?;
-                } else if kind.is_file() && name != LOCK {
-                    let about = entry.metadata().map_err(io_at(&path))?;
+                } else if kind.is_file() {
+                    let about = match entry.metadata() {
+                        Ok(about) => about,
+                        Err(error) if gone(&error) => continue,
+                        Err(error) => return Err(io_at(&path)(error)),
+                    };
                     // what is in the directory under a name that is no key
                     // is no object of the store
                     let Ok(key) = ObjectKey::new(key) else {
@@ -642,6 +756,10 @@ impl Store for FsStore {
         // only the directory the prefix is in is walked, and not the whole
         // of the store
         let within = prefix.as_str().rsplit_once('/').map_or("", |(dir, _)| dir);
+        // nothing is under a name the directory keeps for itself
+        if !within.is_empty() && within.split('/').any(kept) {
+            return Ok(found);
+        }
         walk(&self.root.join(within), within, &mut found)?;
         found.retain(|object| object.key.starts_with(prefix.as_str()));
         found.sort_by(|a, b| a.key.cmp(&b.key));
@@ -777,8 +895,8 @@ impl MemoryStore {
                 bytes,
                 version,
                 modified: SystemTime::now(),
-                media_type: meta.media_type,
-                cache_control: meta.cache_control,
+                media_type: meta.media(),
+                cache_control: meta.cache(),
                 metadata: meta.metadata,
             },
         );

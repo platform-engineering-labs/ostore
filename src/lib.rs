@@ -10,7 +10,8 @@
 //!   nothing is compiled for a store that is not asked for: `HttpSource`
 //!   with `https`, `S3Store` with `s3`, `GcsStore` with `gcs` and
 //!   `AzureStore` with `azure`.
-//! - [`open`] and [`open_source`] make the store a URL names.
+//! - [`open`] and [`open_source`] make the store a URL names, and [`locate`]
+//!   says where it is without opening it.
 //!
 //! The rules are in `Design.md`.
 //!
@@ -45,6 +46,7 @@ mod gcs;
 #[cfg(feature = "https")]
 mod https;
 mod key;
+mod location;
 mod open;
 #[cfg(feature = "s3")]
 mod s3;
@@ -58,6 +60,7 @@ pub use gcs::{GcsCredentials, GcsStore};
 #[cfg(feature = "https")]
 pub use https::{HttpAuth, HttpSource};
 pub use key::{ObjectKey, Prefix};
+pub use location::{Location, locate};
 pub use open::{open, open_source};
 #[cfg(feature = "s3")]
 pub use s3::{S3Credentials, S3Store};

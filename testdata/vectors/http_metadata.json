@@ -1,0 +1,21 @@
+[
+{"name":"none","headers":[],"expect":{"result":"ok","metadata":{}}},
+{"name":"s3","headers":[["x-amz-meta-docker-content-digest","sha256:0a1b"]],"expect":{"result":"ok","metadata":{"docker-content-digest":"sha256:0a1b"}}},
+{"name":"cloud-storage","headers":[["x-goog-meta-docker-content-digest","sha256:0a1b"]],"expect":{"result":"ok","metadata":{"docker-content-digest":"sha256:0a1b"}}},
+{"name":"blob-storage-has-an-underscore-for-a-hyphen","headers":[["x-ms-meta-docker_content_digest","sha256:0a1b"]],"expect":{"result":"ok","metadata":{"docker-content-digest":"sha256:0a1b"}}},
+{"name":"an-underscore-from-s3-stays","headers":[["x-amz-meta-a_b","1"],["x-goog-meta-c_d","2"]],"expect":{"result":"ok","metadata":{"a_b":"1","c_d":"2"}}},
+{"name":"names-of-each","headers":[["x-ms-meta-c","3"],["x-goog-meta-b","2"],["x-amz-meta-a","1"]],"expect":{"result":"ok","metadata":{"a":"1","b":"2","c":"3"}}},
+{"name":"a-header-in-upper-case","headers":[["X-Amz-Meta-Digest","SHA256:0A1B"]],"expect":{"result":"ok","metadata":{"digest":"SHA256:0A1B"}}},
+{"name":"s3-before-cloud-storage","headers":[["x-goog-meta-a","goog"],["x-amz-meta-a","amz"]],"expect":{"result":"ok","metadata":{"a":"amz"}}},
+{"name":"cloud-storage-before-blob-storage","headers":[["x-ms-meta-a","ms"],["x-goog-meta-a","goog"]],"expect":{"result":"ok","metadata":{"a":"goog"}}},
+{"name":"s3-before-blob-storage-under-its-other-name","headers":[["x-ms-meta-a_b","ms"],["x-amz-meta-a-b","amz"]],"expect":{"result":"ok","metadata":{"a-b":"amz"}}},
+{"name":"two-of-blob-storage-that-are-one-name","headers":[["x-ms-meta-a_b","underscore"],["x-ms-meta-a-b","hyphen"]],"expect":{"result":"ok","metadata":{"a-b":"hyphen"}}},
+{"name":"two-of-blob-storage-that-are-one-name-the-other-way","headers":[["x-ms-meta-a-b","hyphen"],["x-ms-meta-a_b","underscore"]],"expect":{"result":"ok","metadata":{"a-b":"hyphen"}}},
+{"name":"a-header-sent-twice","headers":[["x-amz-meta-a","first"],["x-amz-meta-a","second"]],"expect":{"result":"ok","metadata":{"a":"first"}}},
+{"name":"spaces-around-a-value","headers":[["x-amz-meta-a","  a b \t"]],"expect":{"result":"ok","metadata":{"a":"a b"}}},
+{"name":"a-value-that-is-empty","headers":[["x-amz-meta-a",""]],"expect":{"result":"ok","metadata":{"a":""}}},
+{"name":"a-value-that-is-not-ascii","headers":[["x-amz-meta-a","café"],["x-amz-meta-b","kept"]],"expect":{"result":"ok","metadata":{"b":"kept"}}},
+{"name":"after-a-value-that-is-not-ascii-the-next-is-taken","headers":[["x-amz-meta-a","café"],["x-goog-meta-a","goog"]],"expect":{"result":"ok","metadata":{"a":"goog"}}},
+{"name":"no-name","headers":[["x-amz-meta-","1"],["x-ms-meta-","2"]],"expect":{"result":"ok","metadata":{}}},
+{"name":"other-headers","headers":[["x-amz-request-id","1"],["x-amz-metadata","2"],["x-meta-a","3"],["amz-meta-a","4"],["x-oss-meta-a","5"],["content-language","en"]],"expect":{"result":"ok","metadata":{}}}
+]

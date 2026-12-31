@@ -17,8 +17,9 @@
 //! tokio's `spawn_blocking`.
 
 use crate::key::{ObjectKey, Prefix};
+use crate::location::{self, shown};
 use crate::store::{Got, Meta, Object, Size, Source, Store, Tag, When, Wrote};
-use crate::{Error, Result, error::io_at, open::shown};
+use crate::{Error, Result, error::io_at};
 use google_cloud_auth::credentials::Credentials;
 use google_cloud_gax::{error::rpc::Code, paginator::ItemPaginator};
 use google_cloud_storage::{
@@ -105,6 +106,13 @@ enum Answer {
     Other,
 }
 
+/// Whether a read that was answered with `answer` is an error to say, and
+/// not an object that is not there: one that a condition did not hold,
+/// where whoever reads has credentials.
+fn refuses_a_read(answer: Answer, anonymous: bool) -> bool {
+    answer == Answer::Unmet && !anonymous
+}
+
 /// What an error of the client is. The client answers over HTTP for what
 /// reads and writes an object, and over gRPC for the rest, so an error has
 /// a status of one kind or of the other.
@@ -153,32 +161,9 @@ impl GcsStore {
     ///   be used: ones that are wrong or have run out are not taken for
     ///   none.
     pub fn new(url: &str, credentials: GcsCredentials) -> Result<GcsStore> {
-        // what is said of a URL is said without the user in it, which may be
-        // a secret
+        let (name, prefix) = location::bucket(url, "gs")?;
+        let name = name.as_str();
         let shown = shown(url);
-        let (_, after) = url.split_once("://").unwrap_or(("", url));
-        let authority = after
-            .split_once('/')
-            .map_or(after, |(authority, _)| authority);
-        let bad = |why: &str| Error::InvalidStore(format!("{shown:?} {why}"));
-        let rest = url
-            .strip_prefix("gs://")
-            .ok_or_else(|| bad("is not a gs URL"))?;
-        if authority.contains('@')
-            || rest.contains(['?', '#'])
-            || rest.chars().any(|c| c.is_control() || c == ' ')
-        {
-            return Err(bad(
-                "must not contain user information, a query, a fragment, spaces or control \
-                 characters",
-            ));
-        }
-        let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
-        if name.is_empty() {
-            return Err(bad("has no bucket"));
-        }
-        let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-        let prefix = parts.iter().map(|part| format!("{part}/")).collect();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -280,6 +265,19 @@ impl GcsStore {
         }
     }
 
+    /// What a read that failed is, as [`Self::failed`] says what a request
+    /// that failed is, but for an answer that a condition did not hold. A
+    /// read is made on no condition that could fail to hold, so that answer
+    /// is Cloud Storage refusing it for a reason of its own, and is said: it is
+    /// not taken for there being no object. To a reader with no credentials
+    /// it is no object, as what is denied is.
+    fn unread(&self, key: &str, error: google_cloud_storage::Error) -> Result<Answer> {
+        match refuses_a_read(answer(&error), self.anonymous) {
+            true => Err(self.refused(key, &error)),
+            false => self.failed(key, error),
+        }
+    }
+
     /// What a request that was refused is, where it was made on no
     /// condition that could fail to hold: nothing was done, and that is
     /// said, and not taken for an answer.
@@ -302,10 +300,10 @@ impl GcsStore {
     ) -> Result<Answer> {
         let file = tokio::fs::File::open(from).await.map_err(io_at(from))?;
         let mut request = self.storage.write_object(&self.bucket, self.key(key), file);
-        if let Some(cache_control) = &meta.cache_control {
+        if let Some(cache_control) = meta.cache() {
             request = request.set_cache_control(cache_control);
         }
-        if let Some(media_type) = &meta.media_type {
+        if let Some(media_type) = meta.media() {
             request = request.set_content_type(media_type);
         }
         // each name is the object's own, and is answered as the header
@@ -345,7 +343,7 @@ impl GcsStore {
         let mut request = self.storage.read_object(&self.bucket, self.key(key));
         // a tag that is no generation is none this store gave: the
         // object is read
-        if let Some(generation) = known.and_then(|tag| tag.0.parse::<i64>().ok()) {
+        if let Some(generation) = known.and_then(Tag::generation) {
             request = request.set_if_generation_not_match(generation);
         }
         if let Some(offset) = from {
@@ -359,7 +357,7 @@ impl GcsStore {
                 return Ok(Got::Found(None));
             }
             Err(error) => {
-                return match self.failed(key, error)? {
+                return match self.unread(key, error)? {
                     Answer::Unchanged => Ok(Got::Unchanged),
                     _ => Ok(Got::Missing),
                 };
@@ -404,7 +402,7 @@ impl Source for GcsStore {
             match request.send().await {
                 Ok(found) => Ok(u64::try_from(found.size).map_or(Size::Unknown, Size::Known)),
                 Err(error) => {
-                    self.failed(key, error)?;
+                    self.unread(key, error)?;
                     Ok(Size::Missing)
                 }
             }
@@ -421,7 +419,7 @@ impl Source for GcsStore {
             match request.send().await {
                 Ok(found) => Ok(Some(found.content_type).filter(|said| !said.is_empty())),
                 Err(error) => {
-                    self.failed(key, error)?;
+                    self.unread(key, error)?;
                     Ok(None)
                 }
             }
@@ -438,7 +436,7 @@ impl Source for GcsStore {
             match request.send().await {
                 Ok(found) => Ok(Some(found.metadata.into_iter().collect())),
                 Err(error) => {
-                    self.failed(key, error)?;
+                    self.unread(key, error)?;
                     Ok(None)
                 }
             }
@@ -467,10 +465,12 @@ impl Store for GcsStore {
         self.writable()?;
         let only = match when {
             When::Absent => 0,
-            // a tag that is no generation is one the object is not
-            When::Is(tag) => match tag.0.parse::<i64>() {
-                Ok(generation) => generation,
-                Err(_) => return Ok(Wrote::Conflict),
+            // A tag that is no generation is one the object is not, and
+            // Cloud Storage is not asked: it reads 0 as there being no
+            // object, and would write where there is none.
+            When::Is(tag) => match tag.generation() {
+                Some(generation) => generation,
+                None => return Ok(Wrote::Conflict),
             },
         };
         self.runtime.block_on(async {
@@ -546,7 +546,7 @@ impl Store for GcsStore {
                 let object = match item {
                     Ok(object) => object,
                     Err(error) => {
-                        self.failed(prefix, error)?;
+                        self.unread(prefix, error)?;
                         return Ok(objects);
                     }
                 };
@@ -572,5 +572,27 @@ impl Store for GcsStore {
             objects.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(objects)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Answer, refuses_a_read};
+
+    /// A read that Cloud Storage refuses as if a condition had not held is
+    /// said to one with credentials, and is no object to one with none.
+    #[test]
+    fn a_read_that_is_refused_is_not_an_object_that_is_not_there() {
+        assert!(refuses_a_read(Answer::Unmet, false));
+        assert!(!refuses_a_read(Answer::Unmet, true));
+        for answer in [
+            Answer::Missing,
+            Answer::Unchanged,
+            Answer::Denied,
+            Answer::Other,
+        ] {
+            assert!(!refuses_a_read(answer, false), "{answer:?}");
+            assert!(!refuses_a_read(answer, true), "{answer:?}");
+        }
     }
 }

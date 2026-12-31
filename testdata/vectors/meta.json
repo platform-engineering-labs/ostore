@@ -1,0 +1,13 @@
+[
+{"name":"nothing","media_type":null,"cache_control":null,"expect":{"result":"ok","media_type":null,"cache_control":null}},
+{"name":"a-media-type","media_type":"application/json","cache_control":null,"expect":{"result":"ok","media_type":"application/json","cache_control":null}},
+{"name":"a-cache-control","media_type":null,"cache_control":"no-cache","expect":{"result":"ok","media_type":null,"cache_control":"no-cache"}},
+{"name":"both","media_type":"application/json","cache_control":"public, max-age=31536000, immutable","expect":{"result":"ok","media_type":"application/json","cache_control":"public, max-age=31536000, immutable"}},
+{"name":"an-empty-media-type","media_type":"","cache_control":null,"expect":{"result":"ok","media_type":null,"cache_control":null}},
+{"name":"an-empty-cache-control","media_type":null,"cache_control":"","expect":{"result":"ok","media_type":null,"cache_control":null}},
+{"name":"both-empty","media_type":"","cache_control":"","expect":{"result":"ok","media_type":null,"cache_control":null}},
+{"name":"an-empty-media-type-and-a-cache-control","media_type":"","cache_control":"no-cache","expect":{"result":"ok","media_type":null,"cache_control":"no-cache"}},
+{"name":"a-media-type-and-an-empty-cache-control","media_type":"application/json","cache_control":"","expect":{"result":"ok","media_type":"application/json","cache_control":null}},
+{"name":"a-space","media_type":" ","cache_control":" ","expect":{"result":"ok","media_type":" ","cache_control":" "}},
+{"name":"as-it-is-written","media_type":"Text/HTML; charset=UTF-8","cache_control":"No-Cache","expect":{"result":"ok","media_type":"Text/HTML; charset=UTF-8","cache_control":"No-Cache"}}
+]

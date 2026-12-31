@@ -606,3 +606,60 @@ fn without_credentials_a_bucket_is_read_as_anybody_may_and_not_written() {
         "no-credentials"
     );
 }
+
+/// A tag that Cloud Storage could not have given is one the object is not: nothing is
+/// written on the condition that the object is it, and an object is not
+/// taken to be unchanged because of it. A version of Cloud Storage's is a
+/// number above zero.
+#[test]
+#[ignore = "reaches Cloud Storage"]
+fn a_tag_the_bucket_could_not_have_given_is_one_the_object_is_not() {
+    let store = store("tags");
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    std::fs::write(&first, b"first").unwrap();
+    std::fs::write(&second, b"second").unwrap();
+    store.write(&k("a/one"), &first, &Meta::none()).unwrap();
+
+    // 0 is what Cloud Storage reads as there being no object: on the
+    // condition that the object is it, nothing is written where there is none
+    for tag in [
+        "0",
+        "-1",
+        "+1",
+        "01",
+        "",
+        "*",
+        "latest",
+        "1.5",
+        " 1",
+        "9223372036854775808",
+        "\"1\"",
+    ] {
+        let tag = Tag(tag.to_string());
+        for key in ["a/one", "a/none"] {
+            assert_eq!(
+                store
+                    .write_if(&k(key), &second, &When::Is(tag.clone()), &Meta::none())
+                    .unwrap(),
+                Wrote::Conflict,
+                "{tag:?} {key}"
+            );
+        }
+        let mut out = Vec::new();
+        let got = store
+            .read_versioned(&k("a/one"), Some(&tag), &mut out)
+            .unwrap();
+        assert!(matches!(got, Got::Found(Some(_))), "{tag:?}: {got:?}");
+        assert_eq!(out, b"first", "{tag:?}");
+        assert_eq!(
+            store
+                .read_versioned(&k("a/none"), Some(&tag), &mut out)
+                .unwrap(),
+            Got::Missing,
+            "{tag:?}"
+        );
+    }
+    assert_eq!(store.size(&k("a/none")).unwrap(), Size::Missing);
+    empty(&store);
+}

@@ -31,6 +31,25 @@ struct Rules {
     /// What the header of a name of metadata begins with, as the bucket
     /// behind the server has it: none sends none.
     metadata: Option<&'static str>,
+    /// Headers that are sent with every object, as they are.
+    headers: Vec<(String, Vec<u8>)>,
+    /// What is sent as an object's `ETag`, as it is, and not its version.
+    tag: Option<&'static str>,
+    /// Where every request is sent on to, and with which status: the root
+    /// of another server.
+    sends_on: Option<(u16, String)>,
+    /// Where what each request said is put: who asks, and which version is
+    /// known.
+    heard: Option<Arc<Mutex<Vec<Heard>>>>,
+}
+
+/// What a request said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Heard {
+    path: String,
+    authorization: Option<String>,
+    if_none_match: Option<String>,
+    range: Option<String>,
 }
 
 /// What `path` names: each `%` and two hexadecimal digits as the byte they
@@ -86,6 +105,12 @@ fn answer(stream: TcpStream, store: &MemoryStore, rules: &Rules) {
             parts.next().unwrap().to_string(),
         );
         let (mut auth, mut known, mut from) = (None, None, None);
+        let mut heard = Heard {
+            path: path.clone(),
+            authorization: None,
+            if_none_match: None,
+            range: None,
+        };
         loop {
             let mut header = String::new();
             reader.read_line(&mut header).unwrap();
@@ -95,24 +120,45 @@ fn answer(stream: TcpStream, store: &MemoryStore, rules: &Rules) {
             }
             let (name, value) = header.split_once(':').unwrap();
             match name.to_ascii_lowercase().as_str() {
-                "authorization" => auth = Some(value.trim().to_string()),
-                "if-none-match" => known = Some(Tag(value.trim().trim_matches('"').to_string())),
+                "authorization" => {
+                    auth = Some(value.trim().to_string());
+                    heard.authorization = auth.clone();
+                }
+                "if-none-match" => {
+                    known = Some(Tag(value.trim().trim_matches('"').to_string()));
+                    heard.if_none_match = Some(value.trim().to_string());
+                }
                 // `bytes=5-`, which is all that is asked for here
                 "range" => {
+                    heard.range = Some(value.trim().to_string());
                     let asked = value.trim().strip_prefix("bytes=").unwrap();
                     from = Some(asked.strip_suffix('-').unwrap().parse::<usize>().unwrap());
                 }
                 _ => {}
             }
         }
+        if let Some(all) = &rules.heard {
+            all.lock().unwrap().push(heard);
+        }
         let mut reply = |status: &str, tag: Option<&str>, more: &str, body: &[u8]| {
             let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
-            if let Some(tag) = tag.filter(|_| !rules.no_tags) {
-                head.push_str(&format!("ETag: \"{tag}\"\r\n"));
+            match (rules.tag, tag.filter(|_| !rules.no_tags)) {
+                (Some(raw), Some(_)) => head.push_str(&format!("ETag: {raw}\r\n")),
+                (None, Some(tag)) => head.push_str(&format!("ETag: \"{tag}\"\r\n")),
+                _ => {}
             }
             head.push_str(more);
-            head.push_str("\r\n");
-            stream.write_all(head.as_bytes()).unwrap();
+            let mut head = head.into_bytes();
+            if status.starts_with('2') {
+                for (name, value) in &rules.headers {
+                    head.extend_from_slice(name.as_bytes());
+                    head.extend_from_slice(b": ");
+                    head.extend_from_slice(value);
+                    head.extend_from_slice(b"\r\n");
+                }
+            }
+            head.extend_from_slice(b"\r\n");
+            stream.write_all(&head).unwrap();
             if method != "HEAD" {
                 stream.write_all(body).unwrap();
             }
@@ -131,6 +177,27 @@ fn answer(stream: TcpStream, store: &MemoryStore, rules: &Rules) {
             reply("404 Not Found", None, "", b"");
             continue;
         };
+        // sent on to another server, at the same path under its root
+        if let Some((status, root)) = &rules.sends_on {
+            let more = format!("Location: {root}/{key}\r\n");
+            reply(&format!("{status} Sent On"), None, &more, b"");
+            continue;
+        }
+        // Sent on by this server to itself, so many times: `hop/3/a/one` is
+        // sent on three times before it is `a/one`. `nowhere/` is sent on
+        // and not told where.
+        if let Some((hops, rest)) = key.strip_prefix("hop/").and_then(|at| at.split_once('/')) {
+            let more = match hops.parse::<usize>().unwrap() {
+                0 => format!("Location: /objects/a/{rest}\r\n"),
+                hops => format!("Location: /objects/a/hop/{}/{rest}\r\n", hops - 1),
+            };
+            reply("307 Sent On", None, &more, b"");
+            continue;
+        }
+        if key.starts_with("nowhere/") {
+            reply("302 Sent On", None, "", b"");
+            continue;
+        }
         if let Some(asked) = &rules.asked {
             asked.lock().unwrap().push(key.to_string());
         }
@@ -603,6 +670,410 @@ fn vectors_on_disk() {
 fn regenerate_vectors() {
     std::fs::create_dir_all(vectors().parent().unwrap()).unwrap();
     std::fs::write(vectors(), written(&cases())).unwrap();
+    std::fs::write(answered_path(), answered_written(&answered())).unwrap();
+}
+
+/// A case: the headers a server answers of an object, and the metadata of
+/// the object that they are.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Answered {
+    name: String,
+    /// Each header as its name and its value, in the order they are sent.
+    headers: Vec<(String, String)>,
+    expect: Kept,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Kept {
+    result: String,
+    metadata: std::collections::BTreeMap<String, String>,
+}
+
+/// The cases, with the metadata of each written out by hand.
+fn answered() -> Vec<Answered> {
+    let case = |name: &str, headers: &[(&str, &str)], metadata: &[(&str, &str)]| Answered {
+        name: name.to_string(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+        expect: Kept {
+            result: "ok".to_string(),
+            metadata: metadata
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        },
+    };
+    vec![
+        case("none", &[], &[]),
+        case(
+            "s3",
+            &[("x-amz-meta-docker-content-digest", "sha256:0a1b")],
+            &[("docker-content-digest", "sha256:0a1b")],
+        ),
+        case(
+            "cloud-storage",
+            &[("x-goog-meta-docker-content-digest", "sha256:0a1b")],
+            &[("docker-content-digest", "sha256:0a1b")],
+        ),
+        case(
+            "blob-storage-has-an-underscore-for-a-hyphen",
+            &[("x-ms-meta-docker_content_digest", "sha256:0a1b")],
+            &[("docker-content-digest", "sha256:0a1b")],
+        ),
+        case(
+            "an-underscore-from-s3-stays",
+            &[("x-amz-meta-a_b", "1"), ("x-goog-meta-c_d", "2")],
+            &[("a_b", "1"), ("c_d", "2")],
+        ),
+        case(
+            "names-of-each",
+            &[
+                ("x-ms-meta-c", "3"),
+                ("x-goog-meta-b", "2"),
+                ("x-amz-meta-a", "1"),
+            ],
+            &[("a", "1"), ("b", "2"), ("c", "3")],
+        ),
+        case(
+            "a-header-in-upper-case",
+            &[("X-Amz-Meta-Digest", "SHA256:0A1B")],
+            &[("digest", "SHA256:0A1B")],
+        ),
+        case(
+            "s3-before-cloud-storage",
+            &[("x-goog-meta-a", "goog"), ("x-amz-meta-a", "amz")],
+            &[("a", "amz")],
+        ),
+        case(
+            "cloud-storage-before-blob-storage",
+            &[("x-ms-meta-a", "ms"), ("x-goog-meta-a", "goog")],
+            &[("a", "goog")],
+        ),
+        case(
+            "s3-before-blob-storage-under-its-other-name",
+            &[("x-ms-meta-a_b", "ms"), ("x-amz-meta-a-b", "amz")],
+            &[("a-b", "amz")],
+        ),
+        case(
+            "two-of-blob-storage-that-are-one-name",
+            &[("x-ms-meta-a_b", "underscore"), ("x-ms-meta-a-b", "hyphen")],
+            &[("a-b", "hyphen")],
+        ),
+        case(
+            "two-of-blob-storage-that-are-one-name-the-other-way",
+            &[("x-ms-meta-a-b", "hyphen"), ("x-ms-meta-a_b", "underscore")],
+            &[("a-b", "hyphen")],
+        ),
+        case(
+            "a-header-sent-twice",
+            &[("x-amz-meta-a", "first"), ("x-amz-meta-a", "second")],
+            &[("a", "first")],
+        ),
+        case(
+            "spaces-around-a-value",
+            &[("x-amz-meta-a", "  a b \t")],
+            &[("a", "a b")],
+        ),
+        case(
+            "a-value-that-is-empty",
+            &[("x-amz-meta-a", "")],
+            &[("a", "")],
+        ),
+        case(
+            "a-value-that-is-not-ascii",
+            &[("x-amz-meta-a", "caf\u{e9}"), ("x-amz-meta-b", "kept")],
+            &[("b", "kept")],
+        ),
+        case(
+            "after-a-value-that-is-not-ascii-the-next-is-taken",
+            &[("x-amz-meta-a", "caf\u{e9}"), ("x-goog-meta-a", "goog")],
+            &[("a", "goog")],
+        ),
+        case("no-name", &[("x-amz-meta-", "1"), ("x-ms-meta-", "2")], &[]),
+        case(
+            "other-headers",
+            &[
+                ("x-amz-request-id", "1"),
+                ("x-amz-metadata", "2"),
+                ("x-meta-a", "3"),
+                ("amz-meta-a", "4"),
+                ("x-oss-meta-a", "5"),
+                ("content-language", "en"),
+            ],
+            &[],
+        ),
+    ]
+}
+
+fn answered_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/vectors/http_metadata.json")
+}
+
+fn answered_written(cases: &[Answered]) -> String {
+    let lines: Vec<String> = cases
+        .iter()
+        .map(|case| serde_json::to_string(case).unwrap())
+        .collect();
+    format!("[\n{}\n]\n", lines.join(",\n"))
+}
+
+/// Each case's headers are sent by a server, and the metadata that is read
+/// of the object is the case's.
+fn run_answered(cases: &[Answered]) {
+    let mut names: Vec<&str> = cases.iter().map(|case| case.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), cases.len(), "two cases have one name");
+    let store = store_with(&[("a/one", b"one")]);
+    for case in cases {
+        assert_eq!(case.expect.result, "ok", "{}", case.name);
+        let rules = Rules {
+            headers: case
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone().into_bytes()))
+                .collect(),
+            ..Rules::default()
+        };
+        let source = HttpSource::new(&serve(store.clone(), rules), HttpAuth::None).unwrap();
+        assert_eq!(
+            source.metadata(&k("a/one")).unwrap().unwrap(),
+            case.expect.metadata,
+            "{}",
+            case.name
+        );
+        assert_eq!(source.metadata(&k("a/none")).unwrap(), None);
+    }
+}
+
+#[test]
+fn metadata_is_what_the_headers_of_a_bucket_say() {
+    run_answered(&answered());
+}
+
+/// The committed vectors are the ones the cases generate.
+#[test]
+fn metadata_vectors_on_disk() {
+    let path = answered_path();
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}; run regenerate_vectors", path.display()));
+    let on_disk: Vec<Answered> = serde_json::from_str(&text).unwrap();
+    run_answered(&on_disk);
+    assert!(
+        on_disk == answered() && text == answered_written(&answered()),
+        "{} is not what the cases generate: run regenerate_vectors",
+        path.display()
+    );
+}
+
+/// A value that is not text at all, which a vector cannot hold, is passed
+/// over as one that is not ASCII is.
+#[test]
+fn a_header_that_is_not_text_is_passed_over() {
+    let store = store_with(&[("a/one", b"one")]);
+    let rules = Rules {
+        headers: vec![
+            ("x-amz-meta-a".to_string(), vec![0xff, 0xfe]),
+            ("x-amz-meta-b".to_string(), b"kept".to_vec()),
+            ("x-goog-meta-c".to_string(), vec![b'a', 0x80]),
+        ],
+        ..Rules::default()
+    };
+    let source = HttpSource::new(&serve(store, rules), HttpAuth::None).unwrap();
+    let kept = source.metadata(&k("a/one")).unwrap().unwrap();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert_eq!(kept["b"], "kept");
+}
+
+/// A server that has no `ETag` written as one is tells no version of an
+/// object from the next, and a tag that a server could not have given is
+/// not said to one.
+#[test]
+fn a_version_is_an_entity_tag_or_none() {
+    let store = store_with(&[("a/one", b"one")]);
+    let read = |tag: Option<&'static str>, known: Option<&str>| {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let rules = Rules {
+            tag,
+            heard: Some(heard.clone()),
+            ..Rules::default()
+        };
+        let source = HttpSource::new(&serve(store.clone(), rules), HttpAuth::None).unwrap();
+        let known = known.map(|tag| Tag(tag.to_string()));
+        let mut out = Vec::new();
+        let got = source
+            .read_versioned(&k("a/one"), known.as_ref(), &mut out)
+            .unwrap();
+        let said = heard.lock().unwrap()[0].if_none_match.clone();
+        (got, out, said)
+    };
+    let found = |tag: &str| Got::Found(Some(Tag(tag.to_string())));
+    // what a server gives as an entity tag is the version, as it is given
+    assert_eq!(read(Some("\"abc\""), None).0, found("\"abc\""));
+    assert_eq!(read(Some("W/\"abc\""), None).0, found("W/\"abc\""));
+    assert_eq!(read(Some("  \"abc\"  "), None).0, found("\"abc\""));
+    // and what is not written as one is no version
+    for tag in ["abc", "*", "\"abc", "\"a b\"", "\"a\", \"b\""] {
+        assert_eq!(read(Some(tag), None).0, Got::Found(None), "{tag}");
+    }
+    // a tag that is one is said to the server, and no other is: the object
+    // is read
+    assert_eq!(read(None, Some("\"abc\"")).2.as_deref(), Some("\"abc\""));
+    for known in ["*", "", "abc", "W/*", "\"a b\""] {
+        let (got, out, said) = read(None, Some(known));
+        assert_eq!(said, None, "{known:?}");
+        assert!(matches!(got, Got::Found(Some(_))), "{known:?}: {got:?}");
+        assert_eq!(out, b"one", "{known:?}");
+    }
+}
+
+/// Where a server sends a reader on, the reader goes: for the object, for
+/// a part of it, for what there is of it, and with the version it knows.
+#[test]
+fn a_reader_follows_where_a_server_sends_it() {
+    let store = store_with(&[("a/one", b"0123456789")]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("typed");
+    std::fs::write(&file, b"{}").unwrap();
+    store
+        .write(&k("a/typed"), &file, &Meta::of("application/json"))
+        .unwrap();
+    for status in [301, 302, 303, 307, 308] {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let there = serve(
+            store.clone(),
+            Rules {
+                heard: Some(heard.clone()),
+                ..Rules::default()
+            },
+        );
+        let rules = Rules {
+            sends_on: Some((status, there)),
+            ..Rules::default()
+        };
+        let source = HttpSource::new(&serve(store.clone(), rules), HttpAuth::None).unwrap();
+        assert_eq!(read(&source, "a/one").unwrap(), b"0123456789", "{status}");
+        assert_eq!(read(&source, "a/none"), None, "{status}");
+        assert_eq!(from(&source, "a/one", 4).unwrap(), b"456789", "{status}");
+        assert_eq!(source.size(&k("a/one")).unwrap(), Size::Known(10));
+        assert_eq!(
+            source.media_type(&k("a/typed")).unwrap().as_deref(),
+            Some("application/json"),
+            "{status}"
+        );
+        let mut out = Vec::new();
+        let Got::Found(Some(tag)) = source.read_versioned(&k("a/one"), None, &mut out).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            source
+                .read_versioned(&k("a/one"), Some(&tag), &mut out)
+                .unwrap(),
+            Got::Unchanged,
+            "{status}"
+        );
+        // the part that was asked for, and the version that is known, are
+        // said to the server the reader was sent on to
+        let heard = heard.lock().unwrap();
+        assert!(
+            heard
+                .iter()
+                .any(|said| said.range.as_deref() == Some("bytes=4-"))
+        );
+        assert!(
+            heard
+                .iter()
+                .any(|said| said.if_none_match.as_ref() == Some(&tag.0))
+        );
+    }
+}
+
+/// A reader is sent on ten times at most, and one that is sent on and not
+/// told where has nowhere to go.
+#[test]
+fn a_reader_is_sent_on_ten_times_and_no_more() {
+    let store = store_with(&[("a/one", b"one")]);
+    let source = HttpSource::new(&serve(store, Rules::default()), HttpAuth::None).unwrap();
+    assert_eq!(read(&source, "hop/0/a/one").unwrap(), b"one");
+    assert_eq!(read(&source, "hop/9/a/one").unwrap(), b"one");
+    assert_eq!(source.size(&k("hop/9/a/one")).unwrap(), Size::Known(3));
+    let mut out = Vec::new();
+    for key in ["hop/10/a/one", "hop/30/a/one", "nowhere/a/one"] {
+        let error = source.read(&k(key), &mut out).unwrap_err();
+        assert_eq!(error.code(), "io", "{key}: {error}");
+        let error = source.size(&k(key)).unwrap_err();
+        assert_eq!(error.code(), "io", "{key}: {error}");
+    }
+    assert!(out.is_empty());
+}
+
+/// Who a reader is is said to the server that was asked, and to no server
+/// it is sent on to: not one at another host, not one at another port, and
+/// not the same server again.
+#[test]
+fn who_a_reader_is_is_not_said_where_it_is_sent_on() {
+    let store = store_with(&[("a/one", b"one")]);
+    let auth = || HttpAuth::Bearer("t0ken".to_string());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let there = serve(
+        store.clone(),
+        Rules {
+            heard: Some(heard.clone()),
+            ..Rules::default()
+        },
+    );
+    // the same server by another name is another host, and the server as
+    // it is named is another port of the same host
+    let other_host = there.replace("127.0.0.1", "localhost");
+    for (status, there) in [(302, there.clone()), (307, there), (302, other_host)] {
+        heard.lock().unwrap().clear();
+        let first = Arc::new(Mutex::new(Vec::new()));
+        let rules = Rules {
+            auth: Some("Bearer t0ken".to_string()),
+            sends_on: Some((status, there.clone())),
+            heard: Some(first.clone()),
+            ..Rules::default()
+        };
+        let source = HttpSource::new(&serve(store.clone(), rules), auth()).unwrap();
+        assert_eq!(read(&source, "a/one").unwrap(), b"one", "{there}");
+        assert_eq!(source.size(&k("a/one")).unwrap(), Size::Known(3));
+        let first = first.lock().unwrap();
+        assert!(!first.is_empty());
+        assert!(
+            first
+                .iter()
+                .all(|said| said.authorization.as_deref() == Some("Bearer t0ken"))
+        );
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard.len(), 2, "{there}");
+        assert!(
+            heard.iter().all(|said| said.authorization.is_none()),
+            "{there}: {heard:?}"
+        );
+    }
+
+    // The same server again: it is asked a second time without being told
+    // who asks, and one that wants to know refuses.
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let rules = Rules {
+        auth: Some("Bearer t0ken".to_string()),
+        heard: Some(heard.clone()),
+        ..Rules::default()
+    };
+    let source = HttpSource::new(&serve(store, rules), auth()).unwrap();
+    assert_eq!(read(&source, "a/one").unwrap(), b"one");
+    heard.lock().unwrap().clear();
+    let mut out = Vec::new();
+    let error = source.read(&k("hop/0/a/one"), &mut out).unwrap_err();
+    assert_eq!(error.code(), "access-denied", "{error}");
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard.len(), 2);
+    assert_eq!(heard[0].authorization.as_deref(), Some("Bearer t0ken"));
+    assert_eq!(heard[1].authorization, None);
+    assert_eq!(heard[1].path, "/objects/a/a/one");
 }
 
 #[test]

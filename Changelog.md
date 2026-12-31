@@ -36,6 +36,20 @@ the version is 0.x, a minor release may change the API.
   it. A directory cannot: there is none to read, and writing one is the new error
   `unsupported`. A listing of a bucket now has the objects whose keys end in `/`, which it
   passed over before.
+- **A version that a store could not have given is one the object is not:** writing on the
+  condition that the object is it is a conflict, with nothing asked of the store, and reading
+  with it reads the object. A version of S3, Blob Storage and a server is an entity tag,
+  `"…"` or `W/"…"`, and one of Cloud Storage a number above zero: `*`, no text and `0`, which
+  those stores read as something else, are none. `Tag::is_entity_tag` and `Tag::generation`
+  say whether a tag is written as one. A server whose `ETag` is not an entity tag has no
+  version.
+- **A directory keeps names for itself:** a name that begins `.ostore-`, and `.lock`. Writers
+  lock `.ostore-lock`, and an object is written to `.ostore-tmp-…` before it takes its name.
+  No object is under such a name in a directory, none is listed, and writing one is
+  `unsupported`. Under what is a file there is nothing, as in a bucket, and no error.
+- **An empty media type or `Cache-Control` is none.**
+- **`locate`** says where the store a URL names is, as a `Location`, from the text of the URL
+  alone.
 - **`open` and `open_source`** make the store a URL names: `s3://`, `gs://`, `az://`,
   `https://` to read, `file://` or a path.
 - **Errors** have codes: `invalid-store`, `invalid-key`, `access-denied`, `no-credentials`,

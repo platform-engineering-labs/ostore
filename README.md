@@ -90,6 +90,8 @@ fn main() -> ostore::Result<()> {
 Every error has a code, `Error::code()`, which does not change: `invalid-store`, `invalid-key`,
 `access-denied`, `no-credentials`, `invalid-metadata`, `unsupported` and `io`.
 
+`ostore::locate(url)` says where the store a URL names is, without opening it.
+
 A key does not end in `/`, except one made with `ObjectKey::folder("v2/")`: an object named as a
 folder, which a bucket holds like any other and a directory cannot (`unsupported`).
 
@@ -106,13 +108,28 @@ cargo test                    # a directory and memory
 cargo test --all-features     # and what does not reach a cloud
 ```
 
-The test vectors are written by the tests: which text is a key, in `keys.json`, and what a key
-is asked for as over HTTPS, in `key_urls.json`. After changing a case, write them again:
+The test vectors, in `testdata/vectors`, are the cases another implementation must agree on.
+The tests write them:
+
+| File | What its cases are | Written by |
+|---|---|---|
+| `keys.json` | which text is a key, the key of an object named as a folder, or a prefix | `--test keys` |
+| `tags.json` | which text is a version, as an entity tag and as a generation | `--test tags` |
+| `urls.json` | where the store a URL names is: its kind and its parts, or the error | `--test urls` |
+| `meta.json` | what is kept of a media type and a `Cache-Control`, where one is empty | `--test meta` |
+| `metadata.json` | which names and values of metadata a store takes | `--test metadata` |
+| `key_urls.json` | the path a key is asked for as over HTTPS | `--features https --test https` |
+| `http_metadata.json` | the metadata that the headers a server answers are | `--features https --test https` |
+| `azure_metadata.json` | a name of metadata as Blob Storage has it, and back | `--features azure --lib` |
+
+After changing a case, write them again:
 
 ```sh
-cargo test --test keys -- --ignored regenerate_vectors
-cargo test --test metadata -- --ignored regenerate_vectors
+for vectors in keys tags urls meta metadata; do
+    cargo test --test "$vectors" -- --ignored regenerate_vectors
+done
 cargo test --features https --test https -- --ignored regenerate_vectors
+cargo test --features azure --lib -- --ignored regenerate_vectors
 ```
 
 The tests that reach a cloud are ignored unless they are asked for. Each takes a place it may

@@ -18,8 +18,9 @@
 //! tokio's `spawn_blocking`.
 
 use crate::key::{ObjectKey, Prefix};
+use crate::location::{self, shown};
 use crate::store::{Got, Meta, Object, Size, Source, Store, Tag, When, Wrote};
-use crate::{Error, Result, error::io_at, open::shown};
+use crate::{Error, Result, error::io_at};
 use azure_core::{
     credentials::{Secret, TokenCredential},
     http::{Etag, RequestContent, Url},
@@ -133,6 +134,13 @@ enum Answer {
     Other,
 }
 
+/// Whether a read that was answered with `answer` is an error to say, and
+/// not an object that is not there: one that a condition did not hold,
+/// where whoever reads has credentials.
+fn refuses_a_read(answer: Answer, anonymous: bool) -> bool {
+    answer == Answer::Unmet && !anonymous
+}
+
 fn answer(error: &azure_core::Error) -> Answer {
     match error.http_status().map(u16::from) {
         Some(404) => Answer::Missing,
@@ -197,66 +205,6 @@ fn logged_in() -> bool {
         .is_some_and(|subscriptions| subscriptions > 0)
 }
 
-/// The parts of `az://account/container/path`.
-fn parts(url: &str) -> Result<(String, String, String, String)> {
-    // what is said of a URL is said without the user in it, which may be a
-    // secret
-    let shown = shown(url);
-    let (_, after) = url.split_once("://").unwrap_or(("", url));
-    let authority = after
-        .split_once('/')
-        .map_or(after, |(authority, _)| authority);
-    let bad = |why: &str| Error::InvalidStore(format!("{shown:?} {why}"));
-    let rest = url
-        .strip_prefix("az://")
-        .ok_or_else(|| bad("is not an az URL"))?;
-    if authority.contains('@')
-        || rest.contains(['?', '#'])
-        || rest.chars().any(|c| c.is_control() || c == ' ')
-    {
-        return Err(bad(
-            "must not contain user information, a query, a fragment, spaces or control characters",
-        ));
-    }
-    // The account is where a host is, and nowhere else: what follows an
-    // empty one is not taken for it.
-    let (account, path) = rest.split_once('/').unwrap_or((rest, ""));
-    if account.is_empty() {
-        return Err(bad("has no storage account"));
-    }
-    let mut named = path.split('/').filter(|part| !part.is_empty());
-    // An account's name becomes the name of a host, so it is held to what
-    // Azure allows one to be.
-    if !(3..=24).contains(&account.len())
-        || !account
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    {
-        return Err(bad(
-            "must begin with the name of a storage account, which is 3 to 24 lower case letters \
-             and digits: az://account/container/path",
-        ));
-    }
-    let container = named.next().ok_or_else(|| {
-        bad("has no container: an address is az://account/container/path, the storage account first")
-    })?;
-    let fits = (3..=63).contains(&container.len())
-        && container
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !container.starts_with('-')
-        && !container.ends_with('-')
-        && !container.contains("--");
-    if !fits && container != "$web" && container != "$root" {
-        return Err(bad(
-            "names a container that cannot be: one is 3 to 63 lower case letters, digits and \
-             single hyphens",
-        ));
-    }
-    let prefix = named.map(|part| format!("{part}/")).collect();
-    Ok((shown, account.to_string(), container.to_string(), prefix))
-}
-
 impl AzureStore {
     /// The store whose root is at `url`: `az://account/container/path`.
     ///
@@ -268,7 +216,8 @@ impl AzureStore {
     ///   be used: ones that are wrong or have run out are not taken for
     ///   none.
     pub fn new(url: &str, credentials: AzureCredentials) -> Result<AzureStore> {
-        let (shown, account, name, prefix) = parts(url)?;
+        let (account, name, prefix) = location::azure(url)?;
+        let shown = shown(url);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -399,6 +348,19 @@ impl AzureStore {
         }
     }
 
+    /// What a read that failed is, as [`Self::failed`] says what a request
+    /// that failed is, but for an answer that a condition did not hold. A
+    /// read is made on no condition that could fail to hold, so that answer
+    /// is Blob Storage refusing it for a reason of its own, and is said: it is
+    /// not taken for there being no object. To a reader with no credentials
+    /// it is no object, as what is denied is.
+    fn unread(&self, key: &str, error: azure_core::Error) -> Result<Answer> {
+        match refuses_a_read(answer(&error), self.anonymous) {
+            true => Err(self.refused(key, &error)),
+            false => self.failed(key, error),
+        }
+    }
+
     /// What a request that was refused is, where it was made on no
     /// condition that could fail to hold: nothing was done, and that is
     /// said, and not taken for an answer.
@@ -425,8 +387,8 @@ impl AzureStore {
             .await
             .map_err(unreadable)?;
         let mut options = BlockBlobClientUploadOptions {
-            blob_cache_control: meta.cache_control.clone(),
-            blob_content_type: meta.media_type.clone(),
+            blob_cache_control: meta.cache(),
+            blob_content_type: meta.media(),
             metadata: said(meta),
             ..Default::default()
         };
@@ -462,7 +424,11 @@ impl AzureStore {
         to: &mut dyn Write,
     ) -> Result<Got> {
         let options = BlobClientDownloadOptions {
-            if_none_match: known.map(|tag| Etag::from(tag.0.as_str())),
+            // a tag that Blob Storage could not have given is none the
+            // object is: it is read
+            if_none_match: known
+                .filter(|tag| tag.is_entity_tag())
+                .map(|tag| Etag::from(tag.0.as_str())),
             range: from.map(HttpRange::from_offset),
             ..Default::default()
         };
@@ -474,7 +440,7 @@ impl AzureStore {
                 return Ok(Got::Found(None));
             }
             Err(error) => {
-                return match self.failed(key, error)? {
+                return match self.unread(key, error)? {
                     Answer::Unchanged => Ok(Got::Unchanged),
                     _ => Ok(Got::Missing),
                 };
@@ -520,7 +486,7 @@ impl Source for AzureStore {
                     _ => Size::Unknown,
                 }),
                 Err(error) => {
-                    self.failed(key, error)?;
+                    self.unread(key, error)?;
                     Ok(Size::Missing)
                 }
             }
@@ -536,7 +502,7 @@ impl Source for AzureStore {
                     .flatten()
                     .filter(|said| !said.is_empty())),
                 Err(error) => {
-                    self.failed(key, error)?;
+                    self.unread(key, error)?;
                     Ok(None)
                 }
             }
@@ -557,7 +523,7 @@ impl Source for AzureStore {
                     ))
                 }
                 Err(error) => {
-                    self.failed(key, error)?;
+                    self.unread(key, error)?;
                     Ok(None)
                 }
             }
@@ -583,6 +549,12 @@ impl Store for AzureStore {
     fn write_if(&self, key: &ObjectKey, from: &Path, when: &When, meta: &Meta) -> Result<Wrote> {
         meta.check()?;
         self.writable()?;
+        // A tag that Blob Storage could not have given is one the object is
+        // not, and Blob Storage is not asked: it reads `*` as any object at
+        // all.
+        if matches!(when, When::Is(tag) if !tag.is_entity_tag()) {
+            return Ok(Wrote::Conflict);
+        }
         self.runtime.block_on(async {
             match self.put(key, from, Some(when), meta).await? {
                 // the condition did not hold, or the object has gone
@@ -678,7 +650,7 @@ impl Store for AzureStore {
             let mut items = match self.container.list_blobs(Some(options)) {
                 Ok(items) => items,
                 Err(error) => {
-                    self.failed(prefix, error)?;
+                    self.unread(prefix, error)?;
                     return Ok(objects);
                 }
             };
@@ -686,7 +658,7 @@ impl Store for AzureStore {
                 let blob = match item {
                     Ok(blob) => blob,
                     Err(error) => {
-                        self.failed(prefix, error)?;
+                        self.unread(prefix, error)?;
                         return Ok(objects);
                     }
                 };
@@ -717,40 +689,173 @@ impl Store for AzureStore {
 
 #[cfg(test)]
 mod tests {
-    use super::parts;
+    use super::{Answer, answer, name_from, name_to, refuses_a_read};
+    use azure_core::{error::ErrorKind, http::StatusCode};
+    use std::path::PathBuf;
 
-    #[test]
-    fn an_address_is_an_account_a_container_and_a_path() {
-        let (_, account, container, prefix) = parts("az://pelstore/repos/a/b").unwrap();
-        assert_eq!(
-            (account.as_str(), container.as_str(), prefix.as_str()),
-            ("pelstore", "repos", "a/b/")
-        );
-        let (_, _, _, prefix) = parts("az://pelstore/repos").unwrap();
-        assert_eq!(prefix, "");
+    /// A case: a name of metadata as it is `written`, with the header Blob
+    /// Storage answers it as, or a header as it is `read`, with the name it
+    /// is.
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Case {
+        name: String,
+        /// `written` or `read`.
+        way: String,
+        /// The name, where it is written, and the header, where it is read.
+        given: String,
+        expect: Expect,
     }
 
-    #[test]
-    fn an_account_that_could_not_name_a_host_is_refused() {
-        for url in [
-            "az://",
-            "az://pelstore",
-            "az://Pel.Store/repos",
-            "az://evil.example/repos",
-            "az://ab/repos",
-            "az://pelstore/Re_pos",
-            "az://pelstore/-repos",
-            "az://key@pelstore/repos",
-            "az://pelstore/repos?sig=1",
-            "gs://pelstore/repos",
-        ] {
-            assert!(parts(url).is_err(), "{url}");
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Expect {
+        result: String,
+        /// The header, where a name is written, and the name, where a
+        /// header is read.
+        gives: String,
+    }
+
+    /// The cases, with what is expected of each written out by hand.
+    fn cases() -> Vec<Case> {
+        let case = |way: &str, name: &str, given: &str, gives: &str| Case {
+            name: format!("{way}-{name}"),
+            way: way.to_string(),
+            given: given.to_string(),
+            expect: Expect {
+                result: "ok".to_string(),
+                gives: gives.to_string(),
+            },
+        };
+        let (w, r) = ("written", "read");
+        vec![
+            case(w, "a-word", "digest", "x-ms-meta-digest"),
+            case(
+                w,
+                "hyphens",
+                "docker-content-digest",
+                "x-ms-meta-docker_content_digest",
+            ),
+            case(w, "digits", "v2-part-10", "x-ms-meta-v2_part_10"),
+            case(w, "two-hyphens", "a--b", "x-ms-meta-a__b"),
+            case(w, "a-hyphen-at-its-end", "a-", "x-ms-meta-a_"),
+            case(w, "a-letter", "a", "x-ms-meta-a"),
+            case(r, "a-word", "x-ms-meta-digest", "digest"),
+            case(
+                r,
+                "underscores",
+                "x-ms-meta-docker_content_digest",
+                "docker-content-digest",
+            ),
+            case(r, "two-underscores", "x-ms-meta-a__b", "a--b"),
+            case(r, "an-underscore-at-its-end", "x-ms-meta-a_", "a-"),
+            case(
+                r,
+                "upper-case",
+                "x-ms-meta-Docker_Content_Digest",
+                "docker-content-digest",
+            ),
+            case(r, "a-header-in-upper-case", "X-MS-META-DIGEST", "digest"),
+            case(r, "a-hyphen-of-another-writer", "x-ms-meta-a-b", "a-b"),
+            case(r, "an-underscore-first", "x-ms-meta-_a", "-a"),
+        ]
+    }
+
+    /// What Blob Storage answers a name as, and what a header is the name
+    /// of: the name is what follows `x-ms-meta-`, in whatever case.
+    fn given(case: &Case) -> String {
+        const BEGINS: &str = "x-ms-meta-";
+        match case.way.as_str() {
+            "written" => format!("{BEGINS}{}", name_to(&case.given)),
+            "read" => {
+                assert!(case.given.to_ascii_lowercase().starts_with(BEGINS));
+                name_from(&case.given[BEGINS.len()..])
+            }
+            other => panic!("{}: {other:?} is no way", case.name),
         }
     }
 
+    fn run(cases: &[Case]) {
+        let mut names: Vec<&str> = cases.iter().map(|case| case.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), cases.len(), "two cases have one name");
+        for case in cases {
+            assert_eq!(case.expect.result, "ok", "{}", case.name);
+            assert_eq!(given(case), case.expect.gives, "{}", case.name);
+            // a name that is written is the name that is read back
+            if case.way == "written" {
+                let kept = &case.expect.gives["x-ms-meta-".len()..];
+                assert_eq!(name_from(kept), case.given, "{}", case.name);
+            }
+        }
+    }
+
+    fn path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/vectors/azure_metadata.json")
+    }
+
+    fn written(cases: &[Case]) -> String {
+        let lines: Vec<String> = cases
+            .iter()
+            .map(|case| serde_json::to_string(case).unwrap())
+            .collect();
+        format!("[\n{}\n]\n", lines.join(",\n"))
+    }
+
     #[test]
-    fn a_secret_in_an_address_is_not_said_back() {
-        let error = parts("az://hunter2@Bad/repos").unwrap_err().to_string();
-        assert!(!error.contains("hunter2"), "{error}");
+    fn a_name_of_metadata_as_blob_storage_has_it() {
+        run(&cases());
+    }
+
+    /// The committed vectors are the ones the cases generate.
+    #[test]
+    fn vectors_on_disk() {
+        let text = std::fs::read_to_string(path()).unwrap_or_else(|error| {
+            panic!("{}: {error}; run regenerate_vectors", path().display())
+        });
+        let on_disk: Vec<Case> = serde_json::from_str(&text).unwrap();
+        run(&on_disk);
+        assert!(
+            on_disk == cases() && text == written(&cases()),
+            "{} is not what the cases generate: run regenerate_vectors",
+            path().display()
+        );
+    }
+
+    ///     cargo test --features azure --lib -- --ignored regenerate_vectors
+    #[test]
+    #[ignore = "rewrites the vectors"]
+    fn regenerate_vectors() {
+        std::fs::create_dir_all(path().parent().unwrap()).unwrap();
+        std::fs::write(path(), written(&cases())).unwrap();
+    }
+
+    fn answered(status: StatusCode) -> Answer {
+        let kind = ErrorKind::HttpResponse {
+            status,
+            error_code: None,
+            raw_response: None,
+        };
+        answer(&azure_core::Error::with_message(kind, "refused"))
+    }
+
+    /// A read that Blob Storage refuses with 409 or 412 is said to one with
+    /// credentials, and is no object to one with none.
+    #[test]
+    fn a_read_that_is_refused_is_not_an_object_that_is_not_there() {
+        for status in [StatusCode::Conflict, StatusCode::PreconditionFailed] {
+            assert_eq!(answered(status), Answer::Unmet);
+            assert!(refuses_a_read(answered(status), false), "{status}");
+            assert!(!refuses_a_read(answered(status), true), "{status}");
+        }
+        for status in [
+            StatusCode::NotFound,
+            StatusCode::NotModified,
+            StatusCode::Forbidden,
+            StatusCode::InternalServerError,
+        ] {
+            assert!(!refuses_a_read(answered(status), false), "{status}");
+            assert!(!refuses_a_read(answered(status), true), "{status}");
+        }
+        assert_eq!(answered(StatusCode::NotFound), Answer::Missing);
     }
 }

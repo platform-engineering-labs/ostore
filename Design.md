@@ -14,7 +14,7 @@ built on it depends on:
   it is asked for and stored nowhere.
 - **It writes an object on a condition:** only if there is none, or only if it is still the
   version that was read. In a directory this is done while a lock on the object's directory is
-  held, in a file named `.lock`, which is not an object. Reading takes no lock: an object is put
+  held, in a file named `.ostore-lock`, which is not an object. Reading takes no lock: an object is put
   in place whole.
 
 That is what lets two writers change a store without a lock that both must hold: each reads an
@@ -30,6 +30,11 @@ version or its digest in it, is read and written plainly.
   parts with `/` between them, none of them empty, `.` or `..`, and with no `\` and no NUL. No
   store checks a key again, and a directory, memory, a web server and a bucket take the same
   keys. What is not a key is `invalid-key`.
+- **A key is text, in UTF-8.** Nothing else of it is held to anything: it has whatever
+  characters it has, as they are written, and two keys are one where their bytes are the same.
+  Bytes that are not UTF-8 are no key, and where a language lets text hold such bytes, a key
+  that has them is `invalid-key`. No vector has such a key: a vector is text itself, and cannot
+  hold one.
 - **An object that is named as a folder** has a key that ends in `/`: a key, as above, and one
   `/` after it. `v2/` is one, and `a/b/`; `/` is not, and `a//` is not. It is what answers a
   request for a path that ends in `/`, where a bucket is served over HTTPS.
@@ -69,6 +74,26 @@ value:
 - **Writing on a condition** gives one of two: it was written, or the condition did not hold and
   nothing was. It does not say which version the object then is: whoever wants that reads it.
   On the condition that the object is a version, an object that has gone is not written.
+- **A version that a store could not have given is one the object is not.** Each kind of store
+  gives versions that are written one way, and text that is not written that way is no version
+  of any object in it:
+  - Writing on the condition that the object is it is a conflict, and nothing is asked of the
+    store to find that out.
+  - Reading with it as the version that is known reads the object: it is not said to the store.
+  - This is so that what a store reads as something else is never said to it: `*`, which S3, Blob
+    Storage and a server read as any version at all; no text, which they read as no condition;
+    and `0`, which Cloud Storage reads as there being no object.
+  - How a version is written:
+
+    | Store | A version is |
+    |---|---|
+    | S3, Blob Storage, a server | an entity tag: `"…"`, or `W/"…"`, with nothing between the quotes but ASCII from `!` to `~` that is not `"` |
+    | Cloud Storage | a generation: a number above zero and no more than 9223372036854775807, in decimal digits alone, with no sign and no zero before it |
+    | a directory | `sha512:` and 128 lower case hexadecimal digits |
+    | memory | a number above zero, in decimal digits alone |
+
+  - The vectors are in `testdata/vectors/tags.json`: each case is a `tag`, whether it is taken
+    as an `entity-tag` or as a `generation`, and `ok` or `conflict`.
 - **The size of an object** is one of three: there is no object; it is so many bytes, which may
   be none; or the object is there and the store does not say how big it is. An object whose
   size is not said is not taken to be empty.
@@ -86,6 +111,11 @@ value:
 - **An object is written with a media type, or with none:** `application/json`. A bucket keeps
   it as the object's `Content-Type`, and whatever serves the bucket answers with it. It is
   given as it is, and is not checked.
+- **An empty media type is none.** Nothing is said to the store, as where none is said, and it
+  is none to whoever makes what is said of an object with one. Nothing else is none: a space is
+  given as it is. The same is so of an empty `Cache-Control`. The vectors are in
+  `testdata/vectors/meta.json`: each case is a `media_type` and a `cache_control`, either of
+  which may be none, and what a store that keeps them has of each.
 - **A store says the media type of an object as it has it.** There is none where there is no
   object, and none where the store keeps none. For an object that was written with none, S3
   and Blob Storage have one of their own, such as `binary/octet-stream`, and answer that:
@@ -168,7 +198,7 @@ may.
 | `access-denied` | a store refused what was asked of it: whoever asks may not, or has credentials that cannot be used |
 | `no-credentials` | something was asked that needs credentials, and the machine has none: a store that is read as anybody may read it is not written |
 | `invalid-metadata` | what is said of an object when it is written has a name or a value that no store keeps as it is given |
-| `unsupported` | a store cannot do what was asked of it, whoever asks: a directory cannot hold an object that is named as a folder |
+| `unsupported` | a store cannot do what was asked of it, whoever asks: a directory cannot hold an object that is named as a folder, nor one under a name it keeps for itself |
 | `io` | reading or writing failed; the message names what it was at: a file, a directory or the address of an object |
 
 A URL that has a user in it is not written back in an error, since the user may be a secret.
@@ -197,6 +227,25 @@ feature that has it. A server is opened to be read only: opening one to be writt
 The path is the store's root. An object's key follows it, after a `/`. Empty parts of the path
 of a bucket are left out, so that `s3://bucket//a/` is `s3://bucket/a`.
 
+**Where a store is is worked out from the text of its URL alone.** Nothing is opened, and
+nothing is asked of anything, to say what kind of store a URL names and what its parts are, so
+that the same text is the same place in every implementation, and in a program that was built
+without that kind of store. A URL that names no store is `invalid-store` for that, whatever the
+program was built with. What a URL gives:
+
+| Kind | Its parts |
+|---|---|
+| a directory | the `path`: of `file://`, what follows the host, and of what has no `://`, all of it, as it is written |
+| a server | the `root`: the URL without the `/`s at its end |
+| S3, Cloud Storage | the `bucket`, and the `prefix`: what every key begins with there, which is empty, or the parts of the path that are not empty with a `/` after each |
+| Blob Storage | the `account`, the `container`, and the `prefix` |
+
+- A scheme is in lower case: `S3://` is no kind of store.
+- What has a scheme and no `://`, like `s3:bucket`, is a path.
+- The vectors are in `testdata/vectors/urls.json`: each case is a `url`, and the kind of store
+  and its parts, or the code of the error. A case with `unsaid` has that text in its URL, and
+  the error does not say it back.
+
 A store that is opened by its URL is used with what the machine has for credentials, and a
 server is read without saying who reads.
 
@@ -209,11 +258,29 @@ server is read without saying who reads.
   synced and then renamed over it. It is readable by everybody and writable by its owner.
 - **The version of an object** is `sha512:` and the SHA-512 of its bytes, as 128 lower case
   hexadecimal digits.
-- **A write on a condition** takes a lock on the file `.lock` in the object's directory, checks
-  the condition, and writes the object, before it lets the lock go. A file named `.lock` is
-  never listed.
+- **A directory keeps some names for itself:** a name that begins `.ostore-`, and the name
+  `.lock`. A file or a directory of such a name is the store's own, and is never an object.
+  - `.ostore-lock` is the file that writers on a condition lock, one in each directory.
+  - `.ostore-tmp-` and six letters and digits is the file an object is written to before it
+    takes its name. One that a writer left when it was stopped stays, and is no object.
+  - `.lock` is what writers locked once. A directory that has one from then has no object more
+    for it. It is not locked now: writers that lock `.lock` and writers that lock
+    `.ostore-lock` do not wait for each other, so a directory is written by the one or by the
+    other and not by both at once.
+  - A key with a part that is such a name is a key all the same, and a bucket takes it. A
+    directory cannot hold an object under it: there is none to read, its size and its metadata
+    say that there is none, none is listed, and deleting one is no error and deletes nothing.
+    Writing one, plainly or on a condition, and copying to one, is `unsupported`, as it is of
+    an object that is named as a folder: the key is sound, and it is the store that cannot.
+- **A write on a condition** takes a lock on the file `.ostore-lock` in the object's
+  directory, checks the condition, and writes the object, before it lets the lock go.
 - **A copy** is a write of the bytes of the file that was found.
-- **A listing** walks the directory the prefix is in, and not the whole of the store.
+- **A listing** walks the directory the prefix is in, and not the whole of the store. A file
+  that has gone between being found and being looked at is passed over, and is no error.
+- **Under what is a file there is nothing.** Where a part of a key, or of a prefix, is a file
+  and not a directory, there is no object under it, as there is none in a bucket: reading says
+  that there is none, a listing is empty, and deleting is no error. Writing an object there is
+  `io`: a directory cannot hold both `a` and `a/b`, which a bucket can.
 - **An object that is named as a folder cannot be held:** its name is a directory's. There is
   none to read: reading one, its size and its media type say that there is none, and deleting
   one is no error. Writing one, plainly or on a condition, and copying to one, is `unsupported`,
@@ -251,10 +318,24 @@ in a directory or a bucket, and served by whatever serves that.
   `http`.
 - **A reader may say who it is,** with a name and a password or with a token, in the
   `Authorization` header as `Basic` or `Bearer`. A credential is given to what reads, and is
-  not looked up here. It is not sent on to another host that a server redirects to.
-- **The version of an object** is the `ETag` the server answers. It is asked for again with
-  `If-None-Match`, and `304` is an object that has not changed. A server that answers no `ETag`
-  is read each time.
+  not looked up here.
+- **Where a server sends a reader on, the reader goes:** an answer of `3xx` that is not `304`,
+  with a `Location`.
+  - A reader is sent on ten times at most for one request. The eleventh is `io`, and so is an
+    answer that sends it on and has no `Location`.
+  - From `https` a reader goes on to `https` alone: being sent on to `http` is `io`. A store at
+    `http`, which is this machine's own, may be sent on to either.
+  - Who the reader is is said to the server that was asked, and to no server it is sent on to:
+    `Authorization` is in the first request, and in none that follows from it. That is so
+    whether the reader is sent on to another host, to a host under the same name, to another
+    port, to another scheme, or to the same server again. So a server that wants to know who
+    reads, and sends a reader on, refuses it where it arrives: `access-denied`.
+  - What else the request said is said again: the part that is asked for, and the version that
+    is known. A request for what there is of an object, `HEAD`, stays one.
+- **The version of an object** is the `ETag` the server answers, where it is written as an
+  entity tag is, without the spaces around it. It is asked for again with `If-None-Match`, and
+  `304` is an object that has not changed. A server that answers no `ETag`, or one that is not
+  written as an entity tag is, is read each time: its objects have no version.
 - **What a server answers:** `200` is the object. `404` and `410` are no object. `403` is no
   object to a reader that has not said who it is, since that is what serves a bucket answers
   for a key that is not there, and `access-denied` to one that has. `401` is `access-denied`.
@@ -267,9 +348,23 @@ in a directory or a bucket, and served by whatever serves that.
 - **The metadata** is what the server answers to `HEAD` as the headers a bucket answers its
   metadata with: `x-amz-meta-<name>`, `x-goog-meta-<name>` and `x-ms-meta-<name>`, each without
   what it begins with, since which kind of bucket is behind a server is not known. A name is in
-  lower case. In a name from `x-ms-meta-`, each `_` is a `-`. A name that more than one of them
-  has is given once, with the value of the first of them, in that order, that has it. What
-  serves a bucket may leave these headers out, and then an object has none.
+  lower case, whatever case the header was sent in. In a name from `x-ms-meta-`, each `_` is a
+  `-`. What serves a bucket may leave these headers out, and then an object has none.
+  - **A name that more than one header gives is given once.** The headers that begin
+    `x-amz-meta-` are taken first, then `x-goog-meta-`, then `x-ms-meta-`, and among those that
+    begin the same, in the order of their names as bytes, in lower case: so `x-ms-meta-a-b` is
+    before `x-ms-meta-a_b`. The first that gives a name is the one whose value it has. The
+    order the headers were sent in says nothing: not every client of HTTP keeps it.
+  - **Of a header that is sent twice,** the first value is taken.
+  - **A value that is not text is passed over:** one with a byte that is not printable ASCII,
+    from the space to `~`, or a tab. A name whose first header is passed over has the value of
+    the next that gives it, and is none if there is no other.
+  - **The spaces and tabs around a value are left off,** and a value that is then empty is
+    given as empty.
+  - A header that begins as one of the three and has nothing after it gives no name.
+  - The vectors are in `testdata/vectors/http_metadata.json`: each case is the `headers` that
+    are answered, each a name and a value in the order they are sent, and the `metadata` that
+    they are.
 - **The size** is the `Content-Length` the server answers to `HEAD`. Without one, the size is
   not said.
 - **How long is waited:** 15 seconds to reach a server, 60 for it to begin its answer, and 60
@@ -352,8 +447,10 @@ store an S3 bucket is, with the same objects under the same keys.
   not hold.
 - **What Blob Storage answers:** not found is no object. Denied is no object to a reader with
   no credentials, and `access-denied` to one with credentials. A write or a delete on no
-  condition that Blob Storage refuses as if a condition had not held, as of a blob that is
-  leased, is `io`: nothing was done, and that is said.
+  condition that Blob Storage refuses as if a condition had not held, `409` or `412`, as of a
+  blob that is leased, is `io`: nothing was done, and that is said. So is a read, a size, or a
+  listing that it refuses so, to a reader with credentials: it is not taken for there being no
+  object. To a reader with none it is no object, as what is denied is.
 - **The media type** is the blob's `Content-Type`.
 - **An object is read from an offset** as a range of the blob, and `416` is an object that ends
   at the offset or before it.
@@ -368,7 +465,9 @@ store an S3 bucket is, with the same objects under the same keys.
   so that the name that was written is the one that is read. A name is read in lower case: Blob
   Storage gives it in the case it was written in, and takes it in any. Blob Storage answers the
   name `docker-content-digest` as the header `x-ms-meta-docker_content_digest`, and a rule in
-  what serves the container is written against that. A copy keeps it.
+  what serves the container is written against that. A copy keeps it. The vectors are
+  in `testdata/vectors/azure_metadata.json`: each case is a name as it is `written`, with the
+  header it is answered as, or a header as it is `read`, with the name it is.
 
 ### In a bucket of Google Cloud Storage
 
@@ -390,9 +489,12 @@ store an S3 bucket is, with the same objects under the same keys.
 - **The version of an object** is its generation, the number Cloud Storage gives each version
   of an object, written as a decimal number. An object is written on the condition that there
   is none, or that it is the generation that was read, and Cloud Storage refuses the write if
-  that does not hold. A version that is no number is one the object is not.
+  that does not hold. A version that is not a number above zero is one the object is not, and
+  Cloud Storage is not asked: it reads the generation 0 as there being no object.
 - **What Cloud Storage answers:** not found is no object. Denied is no object to a reader with
-  no credentials, and `access-denied` to one with credentials. A write or a delete on no
+  no credentials, and `access-denied` to one with credentials. A read, a size or a listing that
+  Cloud Storage refuses as if a condition had not held is `io` to a reader with credentials,
+  and no object to one with none. A write or a delete on no
   condition that Cloud Storage refuses as if a condition had not held is `io`: nothing was
   done, and that is said.
 - **What may be needed:** to read, getting objects and listing them. To write, also creating
@@ -416,3 +518,12 @@ store an S3 bucket is, with the same objects under the same keys.
 - **A store in a bucket is not to be called on a thread that is running asynchronous tasks:** a
   runtime is not driven from inside another. A program that is asynchronous calls it from a
   thread for what blocks.
+- **Nothing a store does has a deadline of its own.** What is waited for is what is said under
+  each store, and no more: how long a server is waited for, how long credentials are asked
+  for, how long a copy in Blob Storage is asked after, and what the client of each bucket
+  waits and tries again by itself. An object is as large as it is, and reading or writing one
+  takes as long as it takes.
+- **An implementation in a language that has a way to stop what was asked gives it:** every
+  operation of a store takes what stops it, and one that is stopped leaves what an operation
+  that failed leaves. This one has none: what calls a store and wants to wait no longer does
+  so from a thread of its own.

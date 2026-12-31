@@ -309,7 +309,7 @@ fn a_store_in_a_directory() {
     let store = FsStore::new(&root);
     a_store(&store, dir.path());
     // the lock a writer takes is not an object
-    assert!(root.join("a/.lock").exists());
+    assert!(root.join("a/.ostore-lock").exists());
     // a file has no media type, and none is kept for one
     assert_eq!(store.media_type(&k("m/typed")).unwrap(), None);
     // nor is what else is said of it: an object has none, and where there
@@ -617,22 +617,36 @@ fn a_store_that_was_not_built_in_names_its_feature() {
         }
     };
     if cfg!(not(feature = "s3")) {
-        lacking("s3://KEY:SECRET@bucket/path", "s3");
+        lacking("s3://bucket/path", "s3");
     }
     if cfg!(not(feature = "gcs")) {
-        lacking("gs://KEY:SECRET@bucket/path", "gcs");
+        lacking("gs://bucket/path", "gcs");
     }
     if cfg!(not(feature = "azure")) {
-        lacking("az://KEY:SECRET@account/container/path", "azure");
+        lacking("az://account/container/path", "azure");
     }
     if cfg!(not(feature = "https")) {
-        let error = ostore::open_source("https://user:SECRET@hub.example/objects")
+        let error = ostore::open_source("https://hub.example/objects")
             .err()
             .unwrap();
         assert_eq!(error.code(), "invalid-store");
         let said = error.to_string();
         assert!(said.contains("`https` feature"), "{said}");
-        assert!(!said.contains("SECRET"), "{said}");
+    }
+    // A URL that names no store is refused for that, whatever was built
+    // in, and a user that is in it is not said back.
+    for url in [
+        "s3://KEY:SECRET@bucket/path",
+        "gs://KEY:SECRET@bucket/path",
+        "az://KEY:SECRET@account/container/path",
+        "https://user:SECRET@hub.example/objects",
+    ] {
+        for error in [ostore::open(url).err(), ostore::open_source(url).err()] {
+            let error = error.unwrap_or_else(|| panic!("{url} was opened"));
+            assert_eq!(error.code(), "invalid-store", "{url}");
+            assert!(!error.to_string().contains("SECRET"), "{error}");
+            assert!(!error.to_string().contains("feature"), "{error}");
+        }
     }
 }
 
@@ -740,4 +754,206 @@ fn writers_in_a_directory_at_once_lose_nothing() {
     let mut out = Vec::new();
     assert!(FsStore::new(&root).read(&key, &mut out).unwrap());
     assert_eq!(out, b"100");
+}
+
+/// A prefix that is under what is a file names no objects: a directory
+/// answers as a bucket does, with nothing. And what is asked of a key that
+/// is under a file is that there is none.
+#[test]
+fn under_what_is_a_file_there_is_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    let memory = MemoryStore::new();
+    let directory = FsStore::new(dir.path().join("store"));
+    let stores: [&dyn Store; 2] = [&memory, &directory];
+    for store in stores {
+        store.write(&k("a/one"), &file, &Meta::none()).unwrap();
+        for prefix in ["a/one/", "a/one/two", "a/one/two/", "a/one/two/three"] {
+            assert!(store.list(&p(prefix)).unwrap().is_empty(), "{prefix}");
+        }
+        assert_eq!(store.list(&p("a/one")).unwrap().len(), 1);
+        let under = k("a/one/two");
+        let mut out = Vec::new();
+        assert!(!store.read(&under, &mut out).unwrap());
+        assert!(!store.read_from(&under, 1, &mut out).unwrap());
+        assert_eq!(
+            store.read_versioned(&under, None, &mut out).unwrap(),
+            Got::Missing
+        );
+        assert_eq!(store.size(&under).unwrap(), Size::Missing);
+        assert_eq!(store.media_type(&under).unwrap(), None);
+        assert_eq!(store.metadata(&under).unwrap(), None);
+        assert!(!store.copy(&under, &k("b/copy")).unwrap());
+        store.delete(&under).unwrap();
+        assert!(out.is_empty());
+    }
+}
+
+/// What a directory keeps for itself is under names that begin `.ostore-`:
+/// the file its writers lock, and the file an object is written to before
+/// it takes its name. They are never objects, and no object is under such
+/// a name in a directory. Nor under `.lock`, which is what was locked once.
+#[test]
+fn what_a_directory_keeps_for_itself_is_no_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let store = FsStore::new(&root);
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    let none = Meta::none();
+    store.write(&k("a/one"), &file, &none).unwrap();
+    assert_eq!(
+        store
+            .write_if(&k("a/two"), &file, &When::Absent, &none)
+            .unwrap(),
+        Wrote::Written
+    );
+    // the lock is under the name that is kept
+    assert!(root.join("a/.ostore-lock").is_file());
+    assert!(!root.join("a/.lock").exists());
+
+    // what a writer that was stopped left, and what was locked once
+    std::fs::write(root.join("a/.ostore-tmp-Ab12Cd"), b"half").unwrap();
+    std::fs::write(root.join("a/.lock"), b"").unwrap();
+    std::fs::create_dir_all(root.join(".ostore-kept/b")).unwrap();
+    std::fs::write(root.join(".ostore-kept/b/c"), b"kept").unwrap();
+    let listed: Vec<String> = store
+        .list(&p(""))
+        .unwrap()
+        .into_iter()
+        .map(|object| object.key.to_string())
+        .collect();
+    assert_eq!(listed, ["a/one", "a/two"]);
+    assert!(store.list(&p("a/.")).unwrap().is_empty());
+    assert!(store.list(&p(".ostore-kept/")).unwrap().is_empty());
+
+    // such a name is a key, which a bucket takes, and a directory does not
+    for key in [
+        "a/.ostore-lock",
+        "a/.ostore-tmp-Ab12Cd",
+        ".ostore-kept/b/c",
+        "a/.ostore-/b",
+        "a/.lock",
+        ".lock/b",
+    ] {
+        let key = k(key);
+        let mut out = Vec::new();
+        assert!(!store.read(&key, &mut out).unwrap(), "{key}");
+        assert!(!store.read_from(&key, 1, &mut out).unwrap(), "{key}");
+        assert_eq!(
+            store.read_versioned(&key, None, &mut out).unwrap(),
+            Got::Missing,
+            "{key}"
+        );
+        assert!(out.is_empty(), "{key}");
+        assert_eq!(store.size(&key).unwrap(), Size::Missing, "{key}");
+        assert_eq!(store.metadata(&key).unwrap(), None, "{key}");
+        let error = store.write(&key, &file, &none).unwrap_err();
+        assert_eq!(error.code(), "unsupported", "{key}: {error}");
+        let error = store
+            .write_if(&key, &file, &When::Absent, &none)
+            .unwrap_err();
+        assert_eq!(error.code(), "unsupported", "{key}: {error}");
+        let error = store.copy(&k("a/one"), &key).unwrap_err();
+        assert_eq!(error.code(), "unsupported", "{key}: {error}");
+        assert!(!store.copy(&key, &k("a/copy")).unwrap(), "{key}");
+        // and deleting one deletes nothing of the directory's own
+        store.delete(&key).unwrap();
+    }
+    assert!(root.join("a/.ostore-lock").is_file());
+    assert!(root.join("a/.ostore-tmp-Ab12Cd").is_file());
+    assert!(root.join(".ostore-kept/b/c").is_file());
+    assert!(root.join("a/.lock").is_file());
+    // a name that only looks like them is an object's
+    for key in ["a/.ostore", "a/x.ostore-lock", "a/.locked", "a/.lock.json"] {
+        store.write(&k(key), &file, &none).unwrap();
+        assert_eq!(store.size(&k(key)).unwrap(), Size::Known(8), "{key}");
+    }
+    assert_eq!(store.list(&p("")).unwrap().len(), 6);
+    // memory holds what a bucket holds
+    let memory = MemoryStore::new();
+    memory.write(&k("a/.ostore-lock"), &file, &none).unwrap();
+    memory.write(&k("a/.lock"), &file, &none).unwrap();
+    assert_eq!(memory.list(&p("")).unwrap().len(), 2);
+}
+
+/// A listing of a directory while objects are written to it and deleted
+/// from it has objects alone, and is no error: not the file an object is
+/// written to before it takes its name, and not a file that has gone
+/// between being found and being looked at.
+#[test]
+fn a_listing_while_a_directory_is_written_has_objects_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let file = dir.path().join("file");
+    std::fs::write(&file, vec![7u8; 64 << 10]).unwrap();
+    FsStore::new(&root)
+        .write(&k("a/kept"), &file, &Meta::none())
+        .unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for writer in 0..3 {
+            let (root, file, done) = (&root, &file, &done);
+            scope.spawn(move || {
+                let store = FsStore::new(root);
+                let key = k(&format!("a/w{writer}"));
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    store.write(&key, file, &Meta::none()).unwrap();
+                    store
+                        .write_if(&key, file, &When::Absent, &Meta::none())
+                        .unwrap();
+                    store.delete(&key).unwrap();
+                }
+            });
+        }
+        // what went wrong is kept until the writers are stopped: one that
+        // is left running is never done
+        let store = FsStore::new(&root);
+        let mut wrong = Vec::new();
+        for _ in 0..400 {
+            match store.list(&p("")) {
+                Err(error) => wrong.push(error.to_string()),
+                Ok(listed) => {
+                    for object in &listed {
+                        let key = object.key.as_str();
+                        if !matches!(key, "a/kept" | "a/w0" | "a/w1" | "a/w2") {
+                            wrong.push(format!("{key} is no object"));
+                        }
+                    }
+                    if !listed.iter().any(|object| object.key == "a/kept") {
+                        wrong.push("a/kept was not listed".to_string());
+                    }
+                }
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        wrong.sort();
+        wrong.dedup_by_key(|said| said.split(": ").last().map(str::to_string));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// An empty media type is none, and an empty `Cache-Control` is none.
+#[test]
+fn an_empty_media_type_or_cache_control_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    let store = MemoryStore::new();
+    let empty = Meta::of("").cache_control("");
+    store.write(&k("a/one"), &file, &empty).unwrap();
+    assert_eq!(store.media_type(&k("a/one")).unwrap(), None);
+    assert_eq!(store.cache_control(&k("a/one")), None);
+    assert_eq!(
+        store
+            .write_if(&k("a/two"), &file, &When::Absent, &empty)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(store.media_type(&k("a/two")).unwrap(), None);
+    assert_eq!(store.cache_control(&k("a/two")), None);
+    assert!(store.copy(&k("a/one"), &k("a/copy")).unwrap());
+    assert_eq!(store.media_type(&k("a/copy")).unwrap(), None);
+    assert_eq!(store.cache_control(&k("a/copy")), None);
 }
