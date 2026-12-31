@@ -147,16 +147,16 @@ fn a_store_in_a_container() {
             .unwrap(),
         Wrote::Conflict
     );
-    // a tag the object never had, and one that is no ETag of Azure's
-    let stale = Tag("1".to_string());
+    // A tag that is written as Blob Storage writes one, and that the
+    // container did not give: it is Blob Storage that says the object is
+    // not it. And one that is no entity tag at all, which is not asked.
+    let stale = Tag("\"0x8DC0FFEE0BADF00\"".to_string());
+    assert!(stale.is_entity_tag());
+    let no_tag = Tag("1".to_string());
+    assert!(!no_tag.is_entity_tag());
     assert_eq!(
         store
-            .write_if(
-                &k("a/one"),
-                &file("2", b"second"),
-                &When::Is(Tag("\"etag\"".to_string())),
-                &none
-            )
+            .write_if(&k("a/one"), &file("2", b"second"), &When::Is(no_tag), &none)
             .unwrap(),
         Wrote::Conflict
     );

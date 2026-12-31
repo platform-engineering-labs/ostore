@@ -463,12 +463,43 @@ impl FsStore {
         )))
     }
 
+    /// The file at `path` that is an object, if there is one: what is a
+    /// directory is no object, as a key that others are under is none in a
+    /// bucket.
+    fn object(path: &Path) -> Result<Option<File>> {
+        match File::open(path) {
+            // a directory is opened as a file is, where it can be
+            Ok(file) => match file.metadata().map_err(io_at(path))?.is_file() {
+                true => Ok(Some(file)),
+                false => Ok(None),
+            },
+            Err(error) if gone(&error) => Ok(None),
+            // and where it cannot be, that is what is wrong with it
+            Err(_) if path.is_dir() => Ok(None),
+            Err(error) => Err(io_at(path)(error)),
+        }
+    }
+
+    /// What writing an object at `path` is, where a directory is there: a
+    /// directory cannot hold both `a` and `a/b`, which a bucket can.
+    fn in_the_way(path: &Path) -> Option<Error> {
+        path.is_dir().then(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!(
+                    "{}: is a directory, which holds other objects: a directory cannot hold an \
+                     object of that name as well",
+                    path.display()
+                ),
+            ))
+        })
+    }
+
     /// The version of the file at `path`, if there is one.
     fn tag(path: &Path) -> Result<Option<Tag>> {
-        match File::open(path) {
-            Ok(file) => Ok(Some(tag_of(file).map_err(io_at(path))?)),
-            Err(error) if gone(&error) => Ok(None),
-            Err(error) => Err(io_at(path)(error)),
+        match FsStore::object(path)? {
+            Some(file) => Ok(Some(tag_of(file).map_err(io_at(path))?)),
+            None => Ok(None),
         }
     }
 }
@@ -528,13 +559,12 @@ impl Source for FsStore {
             return Ok(false);
         }
         let path = self.path(key);
-        match File::open(&path) {
-            Ok(mut file) => {
+        match FsStore::object(&path)? {
+            Some(mut file) => {
                 io::copy(&mut file, to).map_err(io_at(&path))?;
                 Ok(true)
             }
-            Err(error) if gone(&error) => Ok(false),
-            Err(error) => Err(io_at(&path)(error)),
+            None => Ok(false),
         }
     }
 
@@ -543,8 +573,8 @@ impl Source for FsStore {
             return Ok(false);
         }
         let path = self.path(key);
-        match File::open(&path) {
-            Ok(mut file) => {
+        match FsStore::object(&path)? {
+            Some(mut file) => {
                 // at the end of a file and past it there is nothing to
                 // read, and a file is not asked for what it cannot have
                 let size = file.metadata().map_err(io_at(&path))?.len();
@@ -554,8 +584,7 @@ impl Source for FsStore {
                 }
                 Ok(true)
             }
-            Err(error) if gone(&error) => Ok(false),
-            Err(error) => Err(io_at(&path)(error)),
+            None => Ok(false),
         }
     }
 
@@ -570,10 +599,8 @@ impl Source for FsStore {
             return Ok(Got::Missing);
         }
         let path = self.path(key);
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if gone(&error) => return Ok(Got::Missing),
-            Err(error) => return Err(io_at(&path)(error)),
+        let Some(mut file) = FsStore::object(&path)? else {
+            return Ok(Got::Missing);
         };
         // The file that was opened is read twice, whatever is put under its
         // name meanwhile.
@@ -621,6 +648,9 @@ impl Store for FsStore {
             return Err(refused);
         }
         let path = self.path(key);
+        if let Some(refused) = FsStore::in_the_way(&path) {
+            return Err(refused);
+        }
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(io_at(dir))?;
         FsStore::place(from, &path, dir)
@@ -632,6 +662,11 @@ impl Store for FsStore {
             return Err(refused);
         }
         let path = self.path(key);
+        // whatever the condition, an object is not written where a
+        // directory is
+        if let Some(refused) = FsStore::in_the_way(&path) {
+            return Err(refused);
+        }
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(io_at(dir))?;
 
@@ -645,6 +680,10 @@ impl Store for FsStore {
             .open(&at)
             .map_err(io_at(&at))?;
         lock.lock().map_err(io_at(&at))?;
+        // checked again under the lock: a directory may have been made meanwhile
+        if let Some(refused) = FsStore::in_the_way(&path) {
+            return Err(refused);
+        }
         let holds = match when {
             When::Absent => path.symlink_metadata().is_err(),
             When::Is(tag) => FsStore::tag(&path)?.as_ref() == Some(tag),
@@ -676,12 +715,13 @@ impl Store for FsStore {
         }
         // The file that was opened is what is copied, whatever is put under
         // its name meanwhile: one that has gone by now was not there.
-        let file = match File::open(&source) {
-            Ok(file) => file,
-            Err(error) if gone(&error) => return Ok(false),
-            Err(error) => return Err(io_at(&source)(error)),
+        let Some(file) = FsStore::object(&source)? else {
+            return Ok(false);
         };
         let path = self.path(to);
+        if let Some(refused) = FsStore::in_the_way(&path) {
+            return Err(refused);
+        }
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(io_at(dir))?;
         FsStore::place_file(file, &path, dir)?;
@@ -695,9 +735,15 @@ impl Store for FsStore {
             return Ok(());
         }
         let path = self.path(key);
+        // A file is removed, and a directory never is, empty or not: what
+        // is a directory is no object, and there is none to delete.
+        if path.is_dir() {
+            return Ok(());
+        }
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if gone(&error) => Ok(()),
+            Err(_) if path.is_dir() => Ok(()),
             Err(error) => Err(io_at(&path)(error)),
         }
     }

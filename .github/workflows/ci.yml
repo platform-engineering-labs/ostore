@@ -103,7 +103,7 @@ jobs:
           OSTORE_S3_TEST: ${{ vars.OSTORE_S3_TEST }}
         run: |
           cargo test --features s3 --test s3 -- --ignored
-          cargo test --features s3 --lib -- --ignored
+          cargo test --features s3 --lib -- --ignored s3::
 
   # Run once a bucket is named: the variable OSTORE_GCS_TEST, as
   # gs://bucket/path.

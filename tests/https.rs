@@ -41,6 +41,9 @@ struct Rules {
     /// Where what each request said is put: who asks, and which version is
     /// known.
     heard: Option<Arc<Mutex<Vec<Heard>>>>,
+    /// Answer every request for an object as if it had not changed, whether
+    /// or not the request said which version is known.
+    unchanged_always: bool,
 }
 
 /// What a request said.
@@ -196,6 +199,17 @@ fn answer(stream: TcpStream, store: &MemoryStore, rules: &Rules) {
         }
         if key.starts_with("nowhere/") {
             reply("302 Sent On", None, "", b"");
+            continue;
+        }
+        // Sent on to the server that is named, at this machine or another
+        // name for it: `via/localhost:8080/a/one` is `a/one` there.
+        if let Some((there, rest)) = key.strip_prefix("via/").and_then(|at| at.split_once('/')) {
+            let more = format!("Location: http://{there}/objects/a/{rest}\r\n");
+            reply("302 Sent On", None, &more, b"");
+            continue;
+        }
+        if rules.unchanged_always {
+            reply("304 Not Modified", None, "", b"");
             continue;
         }
         if let Some(asked) = &rules.asked {
@@ -1055,25 +1069,185 @@ fn who_a_reader_is_is_not_said_where_it_is_sent_on() {
         );
     }
 
-    // The same server again: it is asked a second time without being told
-    // who asks, and one that wants to know refuses.
+    // a reader that is sent away says no more who it is, and one that
+    // wants to know refuses it
+    let rules = Rules {
+        auth: Some("Bearer t0ken".to_string()),
+        ..Rules::default()
+    };
+    let wants = serve(store.clone(), rules);
+    let source = HttpSource::new(&wants, auth()).unwrap();
+    let other_port = serve(
+        store.clone(),
+        Rules {
+            sends_on: Some((302, wants.clone())),
+            ..Rules::default()
+        },
+    );
+    let away = other_port
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/objects/a"))
+        .unwrap();
+    let mut out = Vec::new();
+    let error = source
+        .read(&k(&format!("via/{away}/a/one")), &mut out)
+        .unwrap_err();
+    assert_eq!(error.code(), "access-denied", "{error}");
+}
+
+/// Who a reader is is said again where it is sent on to the same place:
+/// the same scheme, host and port as the store's own. So a server that
+/// wants to know who reads, and sends a reader on to another path of its
+/// own, is read.
+#[test]
+fn who_a_reader_is_is_said_again_at_the_same_place() {
+    let store = store_with(&[("a/one", b"one")]);
+    let auth = || HttpAuth::Bearer("t0ken".to_string());
     let heard = Arc::new(Mutex::new(Vec::new()));
     let rules = Rules {
         auth: Some("Bearer t0ken".to_string()),
         heard: Some(heard.clone()),
         ..Rules::default()
     };
-    let source = HttpSource::new(&serve(store, rules), auth()).unwrap();
-    assert_eq!(read(&source, "a/one").unwrap(), b"one");
+    let root = serve(store.clone(), rules);
+    let source = HttpSource::new(&root, auth()).unwrap();
+    // sent on by a path alone, once and many times
+    for key in ["hop/0/a/one", "hop/9/a/one"] {
+        heard.lock().unwrap().clear();
+        assert_eq!(read(&source, key).unwrap(), b"one", "{key}");
+        assert_eq!(source.size(&k(key)).unwrap(), Size::Known(3), "{key}");
+        let heard = heard.lock().unwrap();
+        assert!(heard.len() >= 4, "{key}");
+        assert!(
+            heard
+                .iter()
+                .all(|said| said.authorization.as_deref() == Some("Bearer t0ken")),
+            "{key}: {heard:?}"
+        );
+    }
+    // sent on by a whole URL that is the same place
+    let here = root
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/objects/a"))
+        .unwrap();
+    assert_eq!(read(&source, &format!("via/{here}/a/one")).unwrap(), b"one");
+
+    // A host is the same whatever case it is written in.
+    let port = here.rsplit_once(':').unwrap().1;
+    let named = HttpSource::new(&format!("http://localhost:{port}/objects/a"), auth()).unwrap();
+    heard.lock().unwrap().clear();
+    let key = format!("via/LocalHost:{port}/a/one");
+    assert_eq!(read(&named, &key).unwrap(), b"one");
+    assert!(
+        heard
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|said| said.authorization.is_some())
+    );
+    // and another name for the same server is another host
     heard.lock().unwrap().clear();
     let mut out = Vec::new();
-    let error = source.read(&k("hop/0/a/one"), &mut out).unwrap_err();
+    let error = named
+        .read(&k(&format!("via/127.0.0.1:{port}/a/one")), &mut out)
+        .unwrap_err();
     assert_eq!(error.code(), "access-denied", "{error}");
-    let heard = heard.lock().unwrap();
-    assert_eq!(heard.len(), 2);
-    assert_eq!(heard[0].authorization.as_deref(), Some("Bearer t0ken"));
-    assert_eq!(heard[1].authorization, None);
-    assert_eq!(heard[1].path, "/objects/a/a/one");
+    let said = heard.lock().unwrap().clone();
+    assert_eq!(said.len(), 2);
+    assert!(said[0].authorization.is_some() && said[1].authorization.is_none());
+
+    // A reader that was sent away and comes back does not say who it is
+    // again: once it is not said, it is not said for that request.
+    let away = serve(store, Rules::default());
+    let away = away
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/objects/a"))
+        .unwrap();
+    heard.lock().unwrap().clear();
+    let key = format!("via/{away}/via/{here}/a/one");
+    let error = source.read(&k(&key), &mut out).unwrap_err();
+    assert_eq!(error.code(), "access-denied", "{error}");
+    let said = heard.lock().unwrap().clone();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0].authorization.as_deref(), Some("Bearer t0ken"));
+    assert_eq!(said[1].authorization, None);
+    assert_eq!(said[1].path, "/objects/a/a/one");
+    // and the next request says it again
+    assert_eq!(read(&source, "a/one").unwrap(), b"one");
+}
+
+/// A reader goes where it is sent on with 301, 302, 303, 307 and 308, and
+/// with no other answer: any other that begins with a 3 is an error,
+/// whether or not it says where.
+#[test]
+fn a_reader_is_sent_on_by_five_answers_and_no_other() {
+    let store = store_with(&[("a/one", b"one")]);
+    let there = serve(store.clone(), Rules::default());
+    for status in [300, 305, 306, 310, 399] {
+        let rules = Rules {
+            sends_on: Some((status, there.clone())),
+            ..Rules::default()
+        };
+        let source = HttpSource::new(&serve(store.clone(), rules), HttpAuth::None).unwrap();
+        let mut out = Vec::new();
+        let error = source.read(&k("a/one"), &mut out).unwrap_err();
+        assert_eq!(error.code(), "io", "{status}: {error}");
+        assert!(out.is_empty(), "{status}");
+        assert_eq!(source.size(&k("a/one")).unwrap_err().code(), "io");
+        let error = source
+            .read_versioned(&k("a/one"), None, &mut out)
+            .unwrap_err();
+        assert_eq!(error.code(), "io", "{status}");
+    }
+}
+
+/// An answer that an object has not changed, to a reader that did not say
+/// which version it knows, is an error: there is nothing it has not changed
+/// from.
+#[test]
+fn unchanged_is_an_answer_to_a_version_that_was_said() {
+    let store = store_with(&[("a/one", b"one")]);
+    let rules = Rules {
+        unchanged_always: true,
+        ..Rules::default()
+    };
+    let source = HttpSource::new(&serve(store, rules), HttpAuth::None).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(source.read(&k("a/one"), &mut out).unwrap_err().code(), "io");
+    assert_eq!(
+        source
+            .read_from(&k("a/one"), 1, &mut out)
+            .unwrap_err()
+            .code(),
+        "io"
+    );
+    assert_eq!(source.size(&k("a/one")).unwrap_err().code(), "io");
+    assert_eq!(source.media_type(&k("a/one")).unwrap_err().code(), "io");
+    assert_eq!(source.metadata(&k("a/one")).unwrap_err().code(), "io");
+    assert_eq!(
+        source
+            .read_versioned(&k("a/one"), None, &mut out)
+            .unwrap_err()
+            .code(),
+        "io"
+    );
+    // a version that is no entity tag was not said to the server either
+    for known in ["*", "", "abc"] {
+        let known = Tag(known.to_string());
+        let error = source
+            .read_versioned(&k("a/one"), Some(&known), &mut out)
+            .unwrap_err();
+        assert_eq!(error.code(), "io", "{known:?}");
+    }
+    // and to one that was, it is that the object has not changed
+    let known = Tag("\"abc\"".to_string());
+    assert_eq!(
+        source
+            .read_versioned(&k("a/one"), Some(&known), &mut out)
+            .unwrap(),
+        Got::Unchanged
+    );
+    assert!(out.is_empty());
 }
 
 #[test]

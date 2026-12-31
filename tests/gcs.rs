@@ -133,8 +133,12 @@ fn a_store_in_a_bucket() {
             .unwrap(),
         Wrote::Conflict
     );
-    // a generation the object never was, and a tag that is no generation
-    let stale = Tag("1".to_string());
+    // A generation as Cloud Storage writes one, which the object never
+    // was: it is Cloud Storage that says the object is not it. And a tag
+    // that is no generation at all, which is not asked.
+    let stale = Tag("1700000000000000".to_string());
+    assert!(stale.generation().is_some());
+    assert_eq!(Tag("\"etag\"".to_string()).generation(), None);
     assert_eq!(
         store
             .write_if(

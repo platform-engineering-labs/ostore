@@ -92,6 +92,12 @@ value:
     | a directory | `sha512:` and 128 lower case hexadecimal digits |
     | memory | a number above zero, in decimal digits alone |
 
+  - **A bucket and a server are not asked about a version that is not written their way: a
+    directory and memory hold a version to nothing.** They have no way of their own to read a
+    version as something else, so they turn nothing away beforehand: the version that is given
+    is set beside the version the object has, as text, and it is the object's or it is not.
+    What comes of it is the same, a conflict, or an object that is read.
+
   - The vectors are in `testdata/vectors/tags.json`: each case is a `tag`, whether it is taken
     as an `entity-tag` or as a `generation`, and `ok` or `conflict`.
 - **The size of an object** is one of three: there is no object; it is so many bytes, which may
@@ -288,10 +294,20 @@ server is read without saying who reads.
 - **A copy** is a write of the bytes of the file that was found.
 - **A listing** walks the directory the prefix is in, and not the whole of the store. A file
   that has gone between being found and being looked at is passed over, and is no error.
-- **Under what is a file there is nothing.** Where a part of a key, or of a prefix, is a file
-  and not a directory, there is no object under it, as there is none in a bucket: reading says
-  that there is none, a listing is empty, and deleting is no error. Writing an object there is
-  `io`: a directory cannot hold both `a` and `a/b`, which a bucket can.
+- **A directory cannot hold both `a` and `a/b`, which a bucket can.** A name is a file's or a
+  directory's and not both. What is asked of the one that is not there is answered as a bucket
+  answers where there is no object, and writing it is `io`:
+  - **Under what is a file there is nothing.** Where a part of a key, or of a prefix, is a
+    file and not a directory, there is no object under it: reading says that there is none, a
+    listing is empty, and deleting is no error.
+  - **What is a directory is no object.** Where a key is the name of a directory, as `a` is
+    once `a/b` is written, there is no object under it: reading it, reading it from an offset,
+    its version, its size, its media type and its metadata say that there is none, and of it
+    there is none to copy. Deleting it is no error, and removes nothing: a directory is never
+    removed, whether or not it has anything in it.
+  - **Writing an object where the other is is `io`,** plainly, on a condition, whatever the
+    condition, and as a copy: under what is a file, and where a directory is. Nothing is
+    changed.
 - **An object that is named as a folder cannot be held:** its name is a directory's. There is
   none to read: reading one, its size and its media type say that there is none, and deleting
   one is no error. Writing one, plainly or on a condition, and copying to one, is `unsupported`,
@@ -330,23 +346,49 @@ in a directory or a bucket, and served by whatever serves that.
 - **A reader may say who it is,** with a name and a password or with a token, in the
   `Authorization` header as `Basic` or `Bearer`. A credential is given to what reads, and is
   not looked up here.
-- **Where a server sends a reader on, the reader goes:** an answer of `3xx` that is not `304`,
-  with a `Location`.
-  - A reader is sent on ten times at most for one request. The eleventh is `io`, and so is an
-    answer that sends it on and has no `Location`.
+- **Where a server sends a reader on, the reader goes:** an answer of `301`, `302`, `303`,
+  `307` or `308`, with a `Location`.
+  - No other answer sends a reader on. One of those five with no `Location`, or an empty one,
+    is `io`. Any other answer that begins with a 3, but for `304`, is `io`, whether or not it
+    has a `Location`: `300` and `305` are not followed.
+  - A reader is sent on ten times at most for one request. The eleventh is `io`.
+  - **Where it is sent** is the `Location`, read against the URL that was asked: a whole URL;
+    `//`, a host and a path, with the scheme that was asked; a path from the root of the host;
+    or a path beside the one that was asked. The `.` and `..` parts of a path are taken out, and
+    what follows a `#` is left off. Nothing else of it is changed. A `Location` that is not
+    `http` or `https`, that names no host, or that has a user in it is `io`.
   - From `https` a reader goes on to `https` alone: being sent on to `http` is `io`. A store at
     `http`, which is this machine's own, may be sent on to either.
-  - Who the reader is is said to the server that was asked, and to no server it is sent on to:
-    `Authorization` is in the first request, and in none that follows from it. That is so
-    whether the reader is sent on to another host, to a host under the same name, to another
-    port, to another scheme, or to the same server again. So a server that wants to know who
-    reads, and sends a reader on, refuses it where it arrives: `access-denied`.
-  - What else the request said is said again: the part that is asked for, and the version that
-    is known. A request for what there is of an object, `HEAD`, stays one.
+  - **Who the reader is is said again at the same place, and nowhere else.** `Authorization`
+    is in a request that follows where a server sent the reader only where the scheme, the host
+    and the port are those of the store's own URL, which is what the credentials were given
+    for.
+    - A host is the same whatever case it is written in. A port that is not written is the
+      scheme's own: 443 for `https`, and 80 for `http`.
+    - Another host is another place, and so is a host under the same name, another port, and
+      another scheme.
+    - Once it is not said, it is not said again for that request, though the reader is sent
+      back to where it began: what sent it back was not the store. The next request says it
+      again.
+    - Why: a server that wants to know who reads, and sends a reader from `/v2` to `/v2/`, is
+      read, as it must be. And a credential goes to nothing but what it was given for: a
+      server at another port of a host is another program, which may be anybody's, and a host
+      under the same name may be too.
+  - What else the request said is said again wherever it goes: the part that is asked for,
+    and the version that is known. A request for what there is of an object, `HEAD`, stays one,
+    and a request for an object stays one.
+  - The vectors are in `testdata/vectors/redirects.json`: each case is the `url` a request is
+    made to and what it is answered in turn, each a `status` and a `location`, and the
+    `requests` that are made, each a `url` and whether it has the reader's `credentials`, or
+    the code of the error.
 - **The version of an object** is the `ETag` the server answers, where it is written as an
   entity tag is, without the spaces around it. It is asked for again with `If-None-Match`, and
   `304` is an object that has not changed. A server that answers no `ETag`, or one that is not
   written as an entity tag is, is read each time: its objects have no version.
+- **`304` is an answer to a version that was said.** Where no `If-None-Match` was sent, because
+  no version is known or because the one that is known is not written as an entity tag is, and
+  for a part of an object, for its size, its media type and its metadata, `304` is `io`: there
+  is nothing the object has not changed from.
 - **What a server answers:** `200` is the object. `404` and `410` are no object. `403` is no
   object to a reader that has not said who it is, since that is what serves a bucket answers
   for a key that is not there, and `access-denied` to one that has. `401` is `access-denied`.

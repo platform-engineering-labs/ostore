@@ -16,7 +16,6 @@ use std::{
 };
 use ureq::{
     Agent,
-    config::RedirectAuthHeaders,
     http::{Response, StatusCode, header},
     tls::{Certificate, RootCerts, TlsConfig},
 };
@@ -131,6 +130,189 @@ fn requested(key: &ObjectKey) -> String {
     out
 }
 
+/// How many times a reader is sent on for one request, at most.
+const SENT_ON_AT_MOST: u32 = 10;
+
+/// Where a request is, as a server sends it on from the URL it was made
+/// to: the URL that is asked next, and whether who the reader is is said
+/// there.
+///
+/// - A reader goes where it is sent on with 301, 302, 303, 307 and 308,
+///   which say where in `Location`. One of them that does not say where is
+///   an error, and no other answer sends a reader on.
+/// - It is sent on ten times at most.
+/// - From `https` it goes on to `https` alone.
+/// - Who the reader is is said where the scheme, the host and the port are
+///   those of the URL the request was made to, and nowhere else. A host is
+///   the same whatever case it is written in, and a port that is not
+///   written is the scheme's own: 443 for `https` and 80 for `http`. Once it
+///   is not said it is not said again for that request, though the reader
+///   is sent back to where it began: what sent it back is not the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Route {
+    /// The scheme, the host and the port of the URL the request was made
+    /// to.
+    place: Place,
+    /// The URL that is asked.
+    url: String,
+    /// Whether who the reader is is said there.
+    says_who: bool,
+    /// How many times the request has been sent on.
+    sent_on: u32,
+}
+
+/// A scheme, a host in lower case, and a port.
+type Place = (String, String, u16);
+
+/// The parts of `url`: its scheme in lower case, what names its host as it
+/// is written, and what follows that. A URL that is not `http` or `https`,
+/// that names no host, or that has a user in it is none a reader is sent to.
+fn parts(url: &str) -> std::result::Result<(String, &str, &str), String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| format!("{url:?} is not a URL"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!("{url:?} is not an http or https URL"));
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, after) = rest.split_at(end);
+    if authority.is_empty() {
+        return Err(format!("{url:?} has no host"));
+    }
+    if authority.contains('@') {
+        return Err("a URL with user information in it".to_string());
+    }
+    Ok((scheme, authority, after))
+}
+
+/// The place `url` is at.
+fn place(url: &str) -> std::result::Result<Place, String> {
+    let (scheme, authority, _) = parts(url)?;
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => {
+            let (host, port) = v6
+                .split_once(']')
+                .ok_or_else(|| format!("{url:?} has no host"))?;
+            (format!("[{host}]"), port.strip_prefix(':'))
+        }
+        None => match authority.rsplit_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (authority.to_string(), None),
+        },
+    };
+    let port = match port.filter(|port| !port.is_empty()) {
+        Some(port) => port
+            .parse()
+            .map_err(|_| format!("{url:?} has a port that is not one"))?,
+        None if scheme == "https" => 443,
+        None => 80,
+    };
+    if host.is_empty() {
+        return Err(format!("{url:?} has no host"));
+    }
+    Ok((scheme, host.to_ascii_lowercase(), port))
+}
+
+/// `path` without its `.` and `..` parts, as a URL's path is read.
+fn without_dots(path: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = path.split('/').collect();
+    for (at, part) in parts.iter().enumerate() {
+        let last = at + 1 == parts.len();
+        match *part {
+            "." if last => kept.push(""),
+            "." => {}
+            ".." => {
+                // the first part is what is before the first `/`: nothing
+                if kept.len() > 1 {
+                    kept.pop();
+                }
+                if last {
+                    kept.push("");
+                }
+            }
+            part => kept.push(part),
+        }
+    }
+    kept.join("/")
+}
+
+impl Route {
+    /// A request to `url`.
+    fn from(url: &str) -> std::result::Result<Route, String> {
+        Ok(Route {
+            place: place(url)?,
+            url: url.to_string(),
+            says_who: true,
+            sent_on: 0,
+        })
+    }
+
+    /// Whether an answer of `status` sends a reader on.
+    fn sends_on(status: u16) -> bool {
+        matches!(status, 301 | 302 | 303 | 307 | 308)
+    }
+
+    /// The request was answered with `status`, which sends it on, and
+    /// `location`, which says where.
+    fn sent_on(&mut self, status: u16, location: Option<&str>) -> std::result::Result<(), String> {
+        let location = location
+            .map(str::trim)
+            .filter(|location| !location.is_empty());
+        let Some(location) = location else {
+            return Err(format!(
+                "the server answered {status} and did not say where to"
+            ));
+        };
+        if self.sent_on == SENT_ON_AT_MOST {
+            return Err(format!(
+                "the reader was sent on more than {SENT_ON_AT_MOST} times"
+            ));
+        }
+        // what follows a `#` names a part of what is answered, and is not
+        // asked for
+        let location = location.split('#').next().unwrap_or_default();
+        let (scheme, authority, after) = parts(&self.url)?;
+        let has_scheme = location.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+        let next = if has_scheme {
+            // a whole URL
+            location.to_string()
+        } else if location.starts_with("//") {
+            // a host and a path, with the scheme there is
+            format!("{scheme}:{location}")
+        } else {
+            // a path at the same host: from its root, or from where the
+            // path that was asked is
+            let (path, _) = after.split_once('?').unwrap_or((after, ""));
+            let (to, query) = match location.split_once('?') {
+                Some((to, query)) => (to, format!("?{query}")),
+                None => (location, String::new()),
+            };
+            let joined = match to {
+                "" => path.to_string(),
+                to if to.starts_with('/') => to.to_string(),
+                to => format!("{}/{to}", path.rsplit_once('/').map_or("", |(dir, _)| dir)),
+            };
+            format!("{scheme}://{authority}{}{query}", without_dots(&joined))
+        };
+        let to = place(&next).map_err(|why| format!("the server sent the reader on to {why}"))?;
+        if self.place.0 == "https" && to.0 != "https" {
+            return Err("the server sent the reader on from https to http".to_string());
+        }
+        // once who the reader is is not said, it is not said again
+        self.says_who = self.says_who && to == self.place;
+        self.url = next;
+        self.sent_on += 1;
+        Ok(())
+    }
+}
+
 /// A store at a URL.
 #[derive(Clone, Debug)]
 pub struct HttpSource {
@@ -165,12 +347,12 @@ impl HttpSource {
             .http_status_as_error(false)
             // from https, a server is followed to https alone
             .https_only(verified)
-            // A server is followed where it sends a reader on, ten times at
-            // most, and what says who the reader is is said to the server
-            // that was asked and to no other: not on any request that
-            // follows where a server sent it.
-            .max_redirects(10)
-            .redirect_auth_headers(RedirectAuthHeaders::Never)
+            // Where a server sends a reader on is followed here, and not by
+            // the client: which answers are followed, how many times, and
+            // where who the reader is is said again, are this store's to
+            // say. See [`Route`].
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .tls_config(tls)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
@@ -197,22 +379,43 @@ impl HttpSource {
     ) -> Result<Option<Response<ureq::Body>>> {
         let url = self.url(key);
         let failed = |why: String| Error::Io(io::Error::other(format!("{url}: {why}")));
-        let mut request = match head {
-            true => self.agent.head(&url),
-            false => self.agent.get(&url),
-        };
-        if let Some(auth) = self.auth.header() {
-            request = request.header(header::AUTHORIZATION, auth);
-        }
         // A tag that a server could not have given is none the object is,
         // and it is read: a server reads `*` as any object at all.
-        if let Some(tag) = known.filter(|tag| tag.is_entity_tag()) {
-            request = request.header(header::IF_NONE_MATCH, &tag.0);
+        let known = known.filter(|tag| tag.is_entity_tag());
+        let mut route = Route::from(&url).map_err(failed)?;
+        let response = loop {
+            let mut request = match head {
+                true => self.agent.head(&route.url),
+                false => self.agent.get(&route.url),
+            };
+            // who the reader is is said at the store's own place alone
+            if let Some(auth) = self.auth.header().filter(|_| route.says_who) {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            if let Some(tag) = known {
+                request = request.header(header::IF_NONE_MATCH, &tag.0);
+            }
+            if let Some(offset) = from {
+                request = request.header(header::RANGE, format!("bytes={offset}-"));
+            }
+            let response = request.call().map_err(|error| failed(error.to_string()))?;
+            if !Route::sends_on(response.status().as_u16()) {
+                break response;
+            }
+            let location = response.headers().get(header::LOCATION);
+            let location = location.and_then(|location| location.to_str().ok());
+            route
+                .sent_on(response.status().as_u16(), location)
+                .map_err(failed)?;
+        };
+        // That an object has not changed is an answer to the version that
+        // was said, and to a reader that said none it is no answer.
+        if response.status() == StatusCode::NOT_MODIFIED && known.is_none() {
+            return Err(failed(
+                "the server answered 304 Not Modified, and was not told which version is known"
+                    .to_string(),
+            ));
         }
-        if let Some(offset) = from {
-            request = request.header(header::RANGE, format!("bytes={offset}-"));
-        }
-        let response = request.call().map_err(|error| failed(error.to_string()))?;
         match response.status() {
             StatusCode::OK | StatusCode::NOT_MODIFIED => Ok(Some(response)),
             // a part of the object, and an object that ends before where the
@@ -390,5 +593,344 @@ impl Source for HttpSource {
             }
             kept
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Route;
+    use std::path::PathBuf;
+
+    /// A case: the URL a request is made to, and what each server answers
+    /// in turn to send it on. What is expected is each URL that is asked,
+    /// with whether who the reader is is said there, or the code of the
+    /// error.
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Case {
+        name: String,
+        url: String,
+        sent_on: Vec<Answer>,
+        expect: Expect,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Answer {
+        status: u16,
+        /// What the answer's `Location` is, if it has one.
+        location: Option<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Expect {
+        result: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requests: Vec<Request>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct Request {
+        url: String,
+        /// Whether the request says who the reader is.
+        credentials: bool,
+    }
+
+    /// The cases, with what is expected of each written out by hand.
+    fn cases() -> Vec<Case> {
+        let answers = |sent_on: &[(u16, Option<&str>)]| -> Vec<Answer> {
+            sent_on
+                .iter()
+                .map(|(status, location)| Answer {
+                    status: *status,
+                    location: location.map(str::to_string),
+                })
+                .collect()
+        };
+        let ok = |name: &str, sent_on: &[(u16, Option<&str>)], requests: &[(&str, bool)]| Case {
+            name: name.to_string(),
+            url: requests[0].0.to_string(),
+            sent_on: answers(sent_on),
+            expect: Expect {
+                result: "ok".to_string(),
+                requests: requests
+                    .iter()
+                    .map(|(url, credentials)| Request {
+                        url: url.to_string(),
+                        credentials: *credentials,
+                    })
+                    .collect(),
+            },
+        };
+        let bad = |name: &str, url: &str, sent_on: &[(u16, Option<&str>)]| Case {
+            name: name.to_string(),
+            url: url.to_string(),
+            sent_on: answers(sent_on),
+            expect: Expect {
+                result: "io".to_string(),
+                requests: Vec::new(),
+            },
+        };
+        let hub = "https://hub.example/objects/v2";
+        let eleven: Vec<(u16, Option<&str>)> = vec![(302, Some("/again")); 11];
+        let ten: Vec<(u16, Option<&str>)> = vec![(302, Some("/again")); 10];
+        let mut ten_requests = vec![(hub, true)];
+        ten_requests.extend(vec![("https://hub.example/again", true); 10]);
+        vec![
+            ok("not-sent-on", &[], &[(hub, true)]),
+            // the same scheme, host and port: who reads is said again
+            ok(
+                "a-path",
+                &[(301, Some("/objects/v2/"))],
+                &[(hub, true), ("https://hub.example/objects/v2/", true)],
+            ),
+            ok(
+                "a-path-beside",
+                &[(302, Some("v3/index.json"))],
+                &[
+                    (hub, true),
+                    ("https://hub.example/objects/v3/index.json", true),
+                ],
+            ),
+            ok(
+                "a-path-above",
+                &[(302, Some("../blobs/./a"))],
+                &[(hub, true), ("https://hub.example/blobs/a", true)],
+            ),
+            ok(
+                "a-query",
+                &[(307, Some("/objects/v2?part=1"))],
+                &[(hub, true), ("https://hub.example/objects/v2?part=1", true)],
+            ),
+            ok(
+                "a-whole-url",
+                &[(308, Some("https://hub.example/blobs/a"))],
+                &[(hub, true), ("https://hub.example/blobs/a", true)],
+            ),
+            ok(
+                "a-host-and-a-path",
+                &[(303, Some("//hub.example/blobs/a"))],
+                &[(hub, true), ("https://hub.example/blobs/a", true)],
+            ),
+            ok(
+                "a-host-in-another-case",
+                &[(302, Some("https://Hub.Example/blobs/a"))],
+                &[(hub, true), ("https://Hub.Example/blobs/a", true)],
+            ),
+            ok(
+                "a-scheme-in-another-case",
+                &[(302, Some("HTTPS://hub.example/blobs/a"))],
+                &[(hub, true), ("HTTPS://hub.example/blobs/a", true)],
+            ),
+            ok(
+                "the-port-that-is-the-schemes-own",
+                &[(302, Some("https://hub.example:443/blobs/a"))],
+                &[(hub, true), ("https://hub.example:443/blobs/a", true)],
+            ),
+            ok(
+                "from-the-port-that-is-the-schemes-own",
+                &[(302, Some("http://localhost/blobs/a"))],
+                &[
+                    ("http://localhost:80/objects/v2", true),
+                    ("http://localhost/blobs/a", true),
+                ],
+            ),
+            ok(
+                "what-follows-a-hash-is-not-asked-for",
+                &[(302, Some("/blobs/a#part"))],
+                &[(hub, true), ("https://hub.example/blobs/a", true)],
+            ),
+            ok(
+                "many-times-at-the-same-place",
+                &[(301, Some("/a")), (302, Some("/b")), (307, Some("/c"))],
+                &[
+                    (hub, true),
+                    ("https://hub.example/a", true),
+                    ("https://hub.example/b", true),
+                    ("https://hub.example/c", true),
+                ],
+            ),
+            ok("ten-times", &ten, &ten_requests),
+            // another host, another port, another scheme: it is not said
+            ok(
+                "another-host",
+                &[(302, Some("https://cdn.example/blobs/a"))],
+                &[(hub, true), ("https://cdn.example/blobs/a", false)],
+            ),
+            ok(
+                "a-host-under-the-same-name",
+                &[(302, Some("https://blobs.hub.example/a"))],
+                &[(hub, true), ("https://blobs.hub.example/a", false)],
+            ),
+            ok(
+                "a-host-the-name-is-under",
+                &[(302, Some("https://example/a"))],
+                &[(hub, true), ("https://example/a", false)],
+            ),
+            ok(
+                "another-port",
+                &[(302, Some("https://hub.example:8443/blobs/a"))],
+                &[(hub, true), ("https://hub.example:8443/blobs/a", false)],
+            ),
+            ok(
+                "another-scheme",
+                &[(302, Some("https://localhost:8080/blobs/a"))],
+                &[
+                    ("http://localhost:8080/objects/v2", true),
+                    ("https://localhost:8080/blobs/a", false),
+                ],
+            ),
+            ok(
+                "another-scheme-and-its-own-port",
+                &[(302, Some("https://localhost/blobs/a"))],
+                &[
+                    ("http://localhost/objects/v2", true),
+                    ("https://localhost/blobs/a", false),
+                ],
+            ),
+            ok(
+                "another-name-for-this-machine",
+                &[(302, Some("http://127.0.0.1:8080/blobs/a"))],
+                &[
+                    ("http://localhost:8080/objects/v2", true),
+                    ("http://127.0.0.1:8080/blobs/a", false),
+                ],
+            ),
+            // once it is not said, it is not said again for that request
+            ok(
+                "away-and-back",
+                &[
+                    (302, Some("https://cdn.example/blobs/a")),
+                    (302, Some("https://hub.example/blobs/a")),
+                ],
+                &[
+                    (hub, true),
+                    ("https://cdn.example/blobs/a", false),
+                    ("https://hub.example/blobs/a", false),
+                ],
+            ),
+            ok(
+                "away-and-on-by-a-path",
+                &[(302, Some("https://cdn.example/blobs/a")), (302, Some("b"))],
+                &[
+                    (hub, true),
+                    ("https://cdn.example/blobs/a", false),
+                    ("https://cdn.example/blobs/b", false),
+                ],
+            ),
+            // what does not send a reader on, and where it is not sent
+            bad("eleven-times", hub, &eleven),
+            bad("not-told-where", hub, &[(302, None)]),
+            bad("told-nowhere", hub, &[(302, Some(""))]),
+            bad(
+                "from-https-to-http",
+                hub,
+                &[(302, Some("http://hub.example/blobs/a"))],
+            ),
+            bad(
+                "to-another-kind-of-url",
+                hub,
+                &[(302, Some("ftp://hub.example/blobs/a"))],
+            ),
+            bad(
+                "to-what-is-no-place",
+                hub,
+                &[(302, Some("mailto:hub@hub.example"))],
+            ),
+            bad(
+                "to-a-url-with-a-user",
+                hub,
+                &[(302, Some("https://user:secret@hub.example/a"))],
+            ),
+            bad("to-no-host", hub, &[(302, Some("https:///blobs/a"))]),
+            bad("300-is-not-followed", hub, &[(300, Some("/blobs/a"))]),
+            bad("305-is-not-followed", hub, &[(305, Some("/blobs/a"))]),
+            bad("306-is-not-followed", hub, &[(306, Some("/blobs/a"))]),
+            bad("300-with-nowhere", hub, &[(300, None)]),
+        ]
+    }
+
+    /// What a case comes to: the requests that are made, or that one of the
+    /// answers is an error.
+    fn route(case: &Case) -> Expect {
+        let io = || Expect {
+            result: "io".to_string(),
+            requests: Vec::new(),
+        };
+        let Ok(mut route) = Route::from(&case.url) else {
+            return io();
+        };
+        let asked = |route: &Route| Request {
+            url: route.url.clone(),
+            credentials: route.says_who,
+        };
+        let mut requests = vec![asked(&route)];
+        for answer in &case.sent_on {
+            // an answer that begins with a 3, is not 304, and does not send
+            // a reader on is an error, as any answer that is not known is
+            if !Route::sends_on(answer.status) {
+                assert!((300..400).contains(&answer.status) && answer.status != 304);
+                return io();
+            }
+            if route
+                .sent_on(answer.status, answer.location.as_deref())
+                .is_err()
+            {
+                return io();
+            }
+            requests.push(asked(&route));
+        }
+        Expect {
+            result: "ok".to_string(),
+            requests,
+        }
+    }
+
+    fn run(cases: &[Case]) {
+        let mut names: Vec<&str> = cases.iter().map(|case| case.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), cases.len(), "two cases have one name");
+        for case in cases {
+            assert_eq!(route(case), case.expect, "{}", case.name);
+        }
+    }
+
+    fn path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/vectors/redirects.json")
+    }
+
+    fn written(cases: &[Case]) -> String {
+        let lines: Vec<String> = cases
+            .iter()
+            .map(|case| serde_json::to_string(case).unwrap())
+            .collect();
+        format!("[\n{}\n]\n", lines.join(",\n"))
+    }
+
+    #[test]
+    fn where_a_reader_is_sent_on_and_where_it_says_who_it_is() {
+        run(&cases());
+    }
+
+    /// The committed vectors are the ones the cases generate.
+    #[test]
+    fn vectors_on_disk() {
+        let text = std::fs::read_to_string(path()).unwrap_or_else(|error| {
+            panic!("{}: {error}; run regenerate_vectors", path().display())
+        });
+        let on_disk: Vec<Case> = serde_json::from_str(&text).unwrap();
+        run(&on_disk);
+        assert!(
+            on_disk == cases() && text == written(&cases()),
+            "{} is not what the cases generate: run regenerate_vectors",
+            path().display()
+        );
+    }
+
+    ///     cargo test --features https --lib -- --ignored regenerate_vectors
+    #[test]
+    #[ignore = "rewrites the vectors"]
+    fn regenerate_vectors() {
+        std::fs::create_dir_all(path().parent().unwrap()).unwrap();
+        std::fs::write(path(), written(&cases())).unwrap();
     }
 }

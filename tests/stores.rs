@@ -1007,3 +1007,76 @@ fn a_writer_that_holds_the_lock_keeps_a_conditional_write_out() {
     store.write(&k("a/two"), &file, &Meta::none()).unwrap();
     lock.unlock().unwrap();
 }
+
+/// What is a directory is no object: with `a/b` written, there is none
+/// under `a`, as there is none in a bucket. And nothing of the directory is
+/// deleted for it.
+#[test]
+fn what_is_a_directory_is_no_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"contents").unwrap();
+    let memory = MemoryStore::new();
+    let root = dir.path().join("store");
+    let directory = FsStore::new(&root);
+    let stores: [&dyn Store; 2] = [&memory, &directory];
+    for store in stores {
+        store.write(&k("a/b"), &file, &Meta::none()).unwrap();
+        store.write(&k("c/d/e"), &file, &Meta::none()).unwrap();
+        for key in ["a", "c", "c/d"] {
+            let key = k(key);
+            let mut out = Vec::new();
+            assert!(!store.read(&key, &mut out).unwrap(), "{key}");
+            assert!(!store.read_from(&key, 1, &mut out).unwrap(), "{key}");
+            assert_eq!(
+                store.read_versioned(&key, None, &mut out).unwrap(),
+                Got::Missing,
+                "{key}"
+            );
+            let known = Tag("stale".to_string());
+            assert_eq!(
+                store.read_versioned(&key, Some(&known), &mut out).unwrap(),
+                Got::Missing,
+                "{key}"
+            );
+            assert!(out.is_empty(), "{key}");
+            assert_eq!(store.size(&key).unwrap(), Size::Missing, "{key}");
+            assert_eq!(store.media_type(&key).unwrap(), None, "{key}");
+            assert_eq!(store.metadata(&key).unwrap(), None, "{key}");
+            assert!(!store.copy(&key, &k("z/copy")).unwrap(), "{key}");
+            assert_eq!(store.size(&k("z/copy")).unwrap(), Size::Missing);
+            // deleting it is no error, and deletes nothing
+            store.delete(&key).unwrap();
+        }
+        assert_eq!(store.list(&p("")).unwrap().len(), 2);
+        assert_eq!(store.size(&k("a/b")).unwrap(), Size::Known(8));
+    }
+    // a directory that has nothing in it is not deleted either
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    directory.delete(&k("empty")).unwrap();
+    assert!(root.join("empty").is_dir());
+    assert!(root.join("a").is_dir() && root.join("c/d").is_dir());
+
+    // A directory cannot hold both `a` and `a/b`, which a bucket can:
+    // writing an object where a directory is is an error, whatever the
+    // condition, and nothing is changed.
+    memory.write(&k("a"), &file, &Meta::none()).unwrap();
+    for key in ["a", "c/d", "empty"] {
+        let key = k(key);
+        let error = directory.write(&key, &file, &Meta::none()).unwrap_err();
+        assert_eq!(error.code(), "io", "{key}: {error}");
+        assert!(error.to_string().contains("directory"), "{error}");
+        for when in [When::Absent, When::Is(Tag("stale".to_string()))] {
+            let error = directory
+                .write_if(&key, &file, &when, &Meta::none())
+                .unwrap_err();
+            assert_eq!(error.code(), "io", "{key}: {error}");
+        }
+        let error = directory.copy(&k("a/b"), &key).unwrap_err();
+        assert_eq!(error.code(), "io", "{key}: {error}");
+        // and of what is not there, there is no copy to refuse
+        assert!(!directory.copy(&k("a/none"), &key).unwrap(), "{key}");
+    }
+    assert_eq!(directory.list(&p("")).unwrap().len(), 2);
+    assert!(root.join("empty").is_dir());
+}

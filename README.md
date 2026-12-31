@@ -120,6 +120,7 @@ The tests write them:
 | `metadata.json` | which names and values of metadata a store takes | `--test metadata` |
 | `key_urls.json` | the path a key is asked for as over HTTPS | `--features https --test https` |
 | `http_metadata.json` | the metadata that the headers a server answers are | `--features https --test https` |
+| `redirects.json` | where a reader over HTTPS is sent on to, and where it says who it is | `--features https --lib` |
 | `azure_metadata.json` | a name of metadata as Blob Storage has it, and back | `--features azure --lib` |
 
 After changing a case, write them again:
@@ -129,6 +130,7 @@ for vectors in keys tags urls meta metadata; do
     cargo test --test "$vectors" -- --ignored regenerate_vectors
 done
 cargo test --features https --test https -- --ignored regenerate_vectors
+cargo test --features https --lib -- --ignored regenerate_vectors
 cargo test --features azure --lib -- --ignored regenerate_vectors
 ```
 
@@ -137,7 +139,7 @@ write to, uses a path of its own under it, and deletes what it wrote:
 
 ```sh
 OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --test s3 -- --ignored
-OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored
+OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored s3::
 OSTORE_GCS_TEST=gs://bucket/path cargo test --features gcs --test gcs -- --ignored
 OSTORE_AZURE_TEST=az://account/container/path cargo test --features azure --test azure -- --ignored
 ```

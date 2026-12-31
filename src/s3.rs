@@ -783,7 +783,7 @@ mod tests {
     /// A copy in parts is of objects larger than 5 GiB, which a test does
     /// not write: the parts are made small here, and the copy is the same.
     ///
-    ///     OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored
+    ///     OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored s3::
     #[test]
     #[ignore = "reaches S3"]
     fn an_object_is_copied_in_parts() {
@@ -860,7 +860,7 @@ mod tests {
     /// said is the object's `Cache-Control`, a copy has it, and with nothing
     /// said S3 has none.
     ///
-    ///     OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored
+    ///     OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored s3::
     #[test]
     #[ignore = "reaches S3"]
     fn an_object_has_the_cache_control_it_was_written_with() {

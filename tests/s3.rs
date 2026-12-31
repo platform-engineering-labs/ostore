@@ -131,7 +131,11 @@ fn a_store_in_a_bucket() {
             .unwrap(),
         Wrote::Conflict
     );
+    // A tag that is written as S3 writes one, and that the bucket did not
+    // give: it is S3 that says the object is not it. One that is no entity
+    // tag at all is not asked, and has a test of its own.
     let stale = Tag("\"00000000000000000000000000000000\"".to_string());
+    assert!(stale.is_entity_tag());
     assert_eq!(
         store
             .write_if(

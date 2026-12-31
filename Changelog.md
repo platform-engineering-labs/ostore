@@ -43,6 +43,12 @@ the version is 0.x, a minor release may change the API.
   those stores read as something else, are none. `Tag::is_entity_tag` and `Tag::generation`
   say whether a tag is written as one. A server whose `ETag` is not an entity tag has no
   version.
+- **Over HTTPS, a reader is sent on by `301`, `302`, `303`, `307` and `308`,** ten times at
+  most, and by no other answer. Who the reader is is said again where the scheme, the host and
+  the port are the store's own, and nowhere else. An answer of `304` to a reader that said no
+  version is an error.
+- **What is a directory is no object:** with `a/b` written in a directory, there is none under
+  `a`, and deleting it removes nothing. Writing one there is `io`.
 - **A directory keeps names for itself:** a name that begins `.ostore-`, and `.lock`. Writers
   lock `.lock`, as they always have, so that writers of any version may write to one directory
   at once, and an object is written to `.ostore-tmp-…` before it takes its name.
