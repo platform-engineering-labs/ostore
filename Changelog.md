@@ -3,7 +3,7 @@
 Notable changes to ostore, newest first. Versions follow [semantic versioning](https://semver.org); while
 the version is 0.x, a minor release may change the API.
 
-## Unreleased
+## v0.1.1 - 2027-01-01
 
 - **Credentials that are configured and cannot be got are an error,** `access-denied`, when a
   store is made, and the store is not read as anybody may read it. In S3 that is a profile or
@@ -14,8 +14,9 @@ the version is 0.x, a minor release may change the API.
   S3, Cloud Storage and Blob Storage, and is no longer the end of the list.
 - **A bucket that is gone is not a conflict.** A write on a condition to a bucket or a
   container that is not there is `io`, where the store's answer tells that apart: S3's
-  `NoSuchBucket`, Blob Storage's `ContainerNotFound`, and any "not found" on the condition
-  that there is no object.
+  `NoSuchBucket`, Blob Storage's `ContainerNotFound`, any "not found" from Cloud Storage,
+  which answers an object that is not there as a condition that did not hold, and any "not
+  found" on the condition that there is no object.
 - **In S3, an object larger than 64 MiB is written on a condition,** in parts, with the
   condition said when the parts are made one. It was sent in one request before, and failed
   above what one request takes.

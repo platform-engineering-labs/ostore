@@ -225,6 +225,23 @@ impl S3Store {
                 (When::Is(tag), Some(now)) => now.e_tag() == Some(tag.0.as_str()),
                 (When::Is(_), None) => false,
             };
+            // An object that is not found, under the condition that it is
+            // a version, has gone: unless it is the bucket that has. What
+            // there is of an object does not say which, so the bucket is
+            // asked, and one that is not there is no condition that did not
+            // hold.
+            if now.is_none() && *when != When::Absent {
+                let bucket = self.client.head_bucket().bucket(&self.bucket);
+                if let Err(error) = bucket.send().await
+                    && status(&error) == Some(404)
+                {
+                    return Err(Error::Io(io::Error::other(format!(
+                        "{}: the bucket does not exist: s3://{}",
+                        self.at(key),
+                        self.bucket
+                    ))));
+                }
+            }
             if !holds {
                 return Ok(Wrote::Conflict);
             }
@@ -1196,8 +1213,18 @@ mod tests {
         assert_eq!(send("a/one", &first, When::Is(tag)), Wrote::Conflict);
         // an object that has gone is not written on the condition that it
         // is a version
-        assert_eq!(send("a/gone", &first, When::Is(stale)), Wrote::Conflict);
+        assert_eq!(
+            send("a/gone", &first, When::Is(stale.clone())),
+            Wrote::Conflict
+        );
         assert_eq!(store.size(&k("a/gone")).unwrap(), crate::Size::Missing);
+        // Nor where that is found out before the parts are sent: the bucket
+        // is asked whether it is the one that has gone, and it is there.
+        let before = store
+            .runtime
+            .block_on(store.write_parts(&k("a/gone"), &first, 5, &none, Some(&When::Is(stale))))
+            .unwrap();
+        assert_eq!(before, Wrote::Conflict);
 
         // nothing that was sent and not made an object is left to be paid for
         let left = store.runtime.block_on(async {

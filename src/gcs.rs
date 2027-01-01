@@ -183,17 +183,21 @@ fn page_failed(
 }
 
 /// What a write on a condition that was answered with `answer` did, of the
-/// object at `at`: `absent` is that the condition was that there is none.
-fn conditional(at: &str, absent: bool, answer: Answer) -> Result<Wrote> {
+/// object at `at`.
+fn conditional(at: &str, answer: Answer) -> Result<Wrote> {
     match answer {
-        // Where the condition is that there is no object, there is none to
-        // be gone: what is not found is the bucket. Nothing will make that
-        // condition hold, and it is not said to be one that did not.
-        Answer::Missing if absent => Err(Error::Io(io::Error::other(format!(
+        // What is not found is the bucket, whatever the condition. An
+        // object that is not there, under the condition that it is a
+        // generation, is answered as a condition that did not hold, and
+        // under the condition that there is none there is none to be gone.
+        // Nothing will make a condition hold where there is no bucket, and
+        // it is not said to be one that did not.
+        Answer::Missing => Err(Error::Io(io::Error::other(format!(
             "{at}: the bucket does not exist"
         )))),
-        // the condition did not hold, or the object has gone
-        Answer::Unmet | Answer::Missing | Answer::Unchanged => Ok(Wrote::Conflict),
+        // the condition did not hold: the object is another generation, is
+        // there, or has gone
+        Answer::Unmet | Answer::Unchanged => Ok(Wrote::Conflict),
         _ => Ok(Wrote::Written),
     }
 }
@@ -593,7 +597,7 @@ impl Store for GcsStore {
         };
         self.runtime.block_on(async {
             let answer = self.put(key, from, Some(only), meta).await?;
-            conditional(&self.at(key), *when == When::Absent, answer)
+            conditional(&self.at(key), answer)
         })
     }
 
@@ -696,7 +700,9 @@ impl Store for GcsStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, cannot_be_got, conditional, failed_at, page_failed, refuses_a_read};
+    use super::{
+        Answer, answer, cannot_be_got, conditional, failed_at, page_failed, refuses_a_read,
+    };
     use crate::Wrote;
     use google_cloud_auth::errors::CredentialsError;
     use google_cloud_gax::error::rpc::{Code, Status};
@@ -736,30 +742,27 @@ mod tests {
     #[test]
     fn a_write_on_a_condition_to_a_bucket_that_is_gone_is_an_error() {
         let at = "gs://gone/a/one";
-        let error = conditional(at, true, Answer::Missing).unwrap_err();
-        assert_eq!(error.code(), "io");
-        assert!(error.to_string().contains(at), "{error}");
-        assert!(
-            error.to_string().contains("bucket does not exist"),
-            "{error}"
-        );
-        // the object's own
-        assert_eq!(
-            conditional(at, true, Answer::Unmet).unwrap(),
-            Wrote::Conflict
-        );
-        assert_eq!(
-            conditional(at, false, Answer::Unmet).unwrap(),
-            Wrote::Conflict
-        );
-        assert_eq!(
-            conditional(at, false, Answer::Missing).unwrap(),
-            Wrote::Conflict
-        );
-        assert_eq!(
-            conditional(at, true, Answer::Other).unwrap(),
-            Wrote::Written
-        );
+        // what is not found is the bucket, whatever the condition was: as
+        // the client has it from a write, and from anything else
+        for missing in [answer(&answered(Code::NotFound)), Answer::Missing] {
+            assert_eq!(missing, Answer::Missing);
+            let error = conditional(at, missing).unwrap_err();
+            assert_eq!(error.code(), "io");
+            assert!(error.to_string().contains(at), "{error}");
+            assert!(
+                error.to_string().contains("bucket does not exist"),
+                "{error}"
+            );
+        }
+        // the object's own: it is another generation, it is there, or it
+        // has gone, and Cloud Storage says that the condition did not hold
+        for unmet in [Code::FailedPrecondition, Code::Aborted, Code::AlreadyExists] {
+            let unmet = answer(&answered(unmet));
+            assert_eq!(unmet, Answer::Unmet);
+            assert_eq!(conditional(at, unmet).unwrap(), Wrote::Conflict);
+        }
+        assert_eq!(conditional(at, Answer::Unchanged).unwrap(), Wrote::Conflict);
+        assert_eq!(conditional(at, Answer::Other).unwrap(), Wrote::Written);
     }
 
     /// Credentials that stop being good while a store is used are said with

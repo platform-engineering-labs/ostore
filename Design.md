@@ -505,7 +505,9 @@ A store can be kept in a bucket of AWS's S3, and read and written there.
   condition is said when the parts are made one object, with the same `If-None-Match: *` or
   `If-Match`, and S3 holds the whole to it. Whether it holds is asked before the parts are
   sent, so that one that does not is not sent them to find that out. Where it does not hold by
-  the end, what was sent is aborted, and that is a conflict.
+  the end, what was sent is aborted, and that is a conflict. Where the object is not found
+  before the parts are sent, on the condition that it is a version, the bucket is asked
+  whether it is there: one that is not is `io`, as it is for an object in one request.
 - **The media type** is the object's `Content-Type`.
 - **An object is read from an offset** with `Range: bytes=N-`, and `416` is an object that ends
   at the offset or before it.
@@ -631,11 +633,12 @@ store an S3 bucket is, with the same objects under the same keys.
   is none, or that it is the generation that was read, and Cloud Storage refuses the write if
   that does not hold. A version that is not a number above zero is one the object is not, and
   Cloud Storage is not asked: it reads the generation 0 as there being no object.
-- **A bucket that is gone is not a condition that did not hold.** A write on the condition that
-  there is no object, which Cloud Storage answers as not found, is `io`: there is no object to
-  be gone, and what is not found is the bucket. On the condition that the object is a
-  generation, not found is the object that has gone, a conflict: Cloud Storage does not say
-  there which of the two is not found.
+- **A bucket that is gone is not a condition that did not hold.** A write on a condition that
+  Cloud Storage answers as not found is `io`, whatever the condition: what is not found is the
+  bucket. An object that is not there, on the condition that it is a generation, is answered
+  as a condition that did not hold, and that is the conflict: so is one that never was, and
+  one that has gone since it was read. On the condition that there is no object, there is none
+  to be gone.
 - **An object that is large is written on a condition as any other is:** the condition is
   part of the one write that Google's client sends in parts.
 - **What Cloud Storage answers:** not found is no object. Denied is no object to a reader with

@@ -215,13 +215,50 @@ fn a_store_in_a_bucket() {
             .unwrap(),
         Wrote::Conflict
     );
-    // on a condition that names a version, an object that is gone is not written
+    // On a condition that names a version, an object that is not there is
+    // not written, and that is a condition that did not hold: Cloud Storage
+    // says so, and does not say that nothing is found, which it says of a
+    // bucket that is not there. The generation is one that is written as
+    // Cloud Storage writes one, so that it is Cloud Storage that is asked.
+    assert!(stale.generation().is_some());
+    // an object that never was
     assert_eq!(
         store
-            .write_if(&k("b/gone"), &file("3", b"third"), &When::Is(stale), &none)
+            .write_if(
+                &k("b/never"),
+                &file("3", b"third"),
+                &When::Is(stale.clone()),
+                &none
+            )
             .unwrap(),
         Wrote::Conflict
     );
+    assert_eq!(store.size(&k("b/never")).unwrap(), Size::Missing);
+    // an object that has gone since it was read: under the generation it
+    // was, and under one it never was
+    store
+        .write(&k("b/gone"), &file("3", b"third"), &none)
+        .unwrap();
+    let Got::Found(Some(was)) = read("b/gone", None).0 else {
+        panic!()
+    };
+    assert!(was.generation().is_some());
+    store.delete(&k("b/gone")).unwrap();
+    for tag in [was, stale] {
+        assert_eq!(
+            store
+                .write_if(
+                    &k("b/gone"),
+                    &file("3", b"third"),
+                    &When::Is(tag.clone()),
+                    &none
+                )
+                .unwrap(),
+            Wrote::Conflict,
+            "{tag}"
+        );
+    }
+    assert_eq!(store.size(&k("b/gone")).unwrap(), Size::Missing);
     store.write(&k("a/three"), &file("4", b""), &none).unwrap();
     // Cloud Storage has no media type for an object that was written with
     // none: S3 and Blob Storage have one of their own
