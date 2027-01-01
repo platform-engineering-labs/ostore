@@ -19,9 +19,12 @@
 use crate::key::{ObjectKey, Prefix};
 use crate::location::{self, shown};
 use crate::store::{Got, Meta, Object, Size, Source, Store, Tag, When, Wrote};
-use crate::{Error, Result, error::io_at};
-use google_cloud_auth::credentials::Credentials;
-use google_cloud_gax::{error::rpc::Code, paginator::ItemPaginator};
+use crate::{
+    Error, Result,
+    error::{io_at, not_taken, read_failed},
+};
+use google_cloud_auth::{credentials::Credentials, errors::CredentialsError};
+use google_cloud_gax::{error::rpc::Code, paginator::Paginator};
 use google_cloud_storage::{
     builder_ext::RewriteObjectExt,
     client::{Storage, StorageControl},
@@ -135,6 +138,105 @@ fn answer(error: &google_cloud_storage::Error) -> Answer {
     }
 }
 
+/// What a request that failed is, at the address `at`, where `Ok(answer)`
+/// is an answer that is no error of its own.
+fn failed_at(at: &str, anonymous: bool, error: google_cloud_storage::Error) -> Result<Answer> {
+    match answer(&error) {
+        // Cloud Storage says this of an object that is not there, to one
+        // who may not list the bucket.
+        Answer::Denied if anonymous => Ok(Answer::Missing),
+        // Credentials that could not be made good when the request was
+        // made, as a token that could not be renewed: why is kept. It is
+        // what the client says of it, which has no token in it.
+        Answer::Denied if error.is_authentication() => {
+            Err(Error::AccessDenied(format!("{at}: {error}")))
+        }
+        Answer::Denied => Err(Error::AccessDenied(at.to_string())),
+        Answer::Other => Err(Error::Io(io::Error::other(format!("{at}: {error}")))),
+        answer => Ok(answer),
+    }
+}
+
+/// What a page of a listing that failed is: the `first`, or one after it.
+fn page_failed(
+    at: &str,
+    anonymous: bool,
+    first: bool,
+    error: google_cloud_storage::Error,
+) -> Result<()> {
+    if first {
+        // where there is no bucket there is nothing, and what is forbidden
+        // to a reader with no credentials is not there
+        if refuses_a_read(answer(&error), anonymous) {
+            return Err(Error::Io(io::Error::other(format!("{at}: {error}"))));
+        }
+        return failed_at(at, anonymous, error).map(|_| ());
+    }
+    // A listing is whole or an error: what was gathered is not the list,
+    // whatever the page that is missing failed with.
+    match answer(&error) {
+        Answer::Denied if !anonymous => failed_at(at, anonymous, error).map(|_| ()),
+        _ => Err(Error::Io(io::Error::other(format!(
+            "{at}: a part of the listing could not be read, after its beginning was: {error}"
+        )))),
+    }
+}
+
+/// What a write on a condition that was answered with `answer` did, of the
+/// object at `at`: `absent` is that the condition was that there is none.
+fn conditional(at: &str, absent: bool, answer: Answer) -> Result<Wrote> {
+    match answer {
+        // Where the condition is that there is no object, there is none to
+        // be gone: what is not found is the bucket. Nothing will make that
+        // condition hold, and it is not said to be one that did not.
+        Answer::Missing if absent => Err(Error::Io(io::Error::other(format!(
+            "{at}: the bucket does not exist"
+        )))),
+        // the condition did not hold, or the object has gone
+        Answer::Unmet | Answer::Missing | Answer::Unchanged => Ok(Wrote::Conflict),
+        _ => Ok(Wrote::Written),
+    }
+}
+
+/// The status a metadata service answered with, where asking it for
+/// credentials failed with `error` and it was one that answered.
+fn machine_answered(error: &CredentialsError) -> Option<u16> {
+    let mut source = std::error::Error::source(error);
+    while let Some(inner) = source {
+        if let Some(status) = inner
+            .downcast_ref::<google_cloud_gax::error::Error>()
+            .and_then(|error| error.http_status_code())
+        {
+            return Some(status);
+        }
+        source = inner.source();
+    }
+    None
+}
+
+/// Whether credentials of the machine's own that could not be had are
+/// ones it has and that could not be got, and not ones it does not have:
+/// by the `status` its metadata service answered with, if one answered, and
+/// whether the machine `names` a metadata service.
+fn cannot_be_got(status: Option<u16>, names: bool) -> bool {
+    match status {
+        // It answered that it cannot say now: it is asked too much, or it
+        // has failed. A machine that has no account is answered that there
+        // is none, and anything else that answers so is not the service.
+        Some(status) => matches!(status, 408 | 429 | 500..=599),
+        // Nothing answered: where the machine says it has a metadata
+        // service, it has one, and it could not be reached.
+        None => names,
+    }
+}
+
+/// Whether the machine says where its metadata service is, and so that it
+/// has one: `GCE_METADATA_HOST`, which Google's client asks in place of the
+/// service's own name.
+fn names_a_service() -> bool {
+    std::env::var_os("GCE_METADATA_HOST").is_some_and(|host| !host.is_empty())
+}
+
 /// Whether the machine has credentials Google's tools would find without
 /// asking anything of the network: a file that is named, or the one
 /// `gcloud` keeps.
@@ -173,13 +275,18 @@ impl GcsStore {
         // having ones that cannot be used is said and not taken for none.
         let (found, anonymous) = runtime.block_on(async {
             let anonymous = || google_cloud_auth::credentials::anonymous::Builder::new().build();
-            let usable = |credentials: Credentials, limit: Duration| async move {
+            // why credentials could not be had, and the status a metadata
+            // service answered with where one did
+            let asked = |credentials: Credentials, limit: Duration| async move {
                 let headers = credentials.headers(Default::default());
                 match tokio::time::timeout(limit, headers).await {
                     Ok(Ok(_)) => Ok(credentials),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("no answer when asking for credentials".to_string()),
+                    Ok(Err(error)) => Err((error.to_string(), machine_answered(&error))),
+                    Err(_) => Err(("no answer when asking for credentials".to_string(), None)),
                 }
+            };
+            let usable = |credentials: Credentials, limit: Duration| async move {
+                asked(credentials, limit).await.map_err(|(why, _)| why)
             };
             match &credentials {
                 GcsCredentials::ServiceAccountKey(key) => {
@@ -202,8 +309,18 @@ impl GcsStore {
                         // machine at Google: one that does not answer is no
                         // credentials, and the store is read as anybody may
                         // read it
-                        (Ok(built), false) => match usable(built, ASKING).await {
+                        (Ok(built), false) => match asked(built, ASKING).await {
                             Ok(found) => Ok((found, false)),
+                            // But a machine whose metadata service says that
+                            // it cannot give them now has them, and they
+                            // could not be got: that is said, and is not
+                            // taken for having none.
+                            Err((why, status)) if cannot_be_got(status, names_a_service()) => {
+                                Err(denied(format!(
+                                    "the credentials of this machine could not be got from its \
+                                     metadata service: {why}"
+                                )))
+                            }
                             Err(_) => Ok((anonymous(), true)),
                         },
                         (Err(_), false) => Ok((anonymous(), true)),
@@ -244,15 +361,12 @@ impl GcsStore {
     /// What a request that failed is, where `Ok(answer)` is an answer that
     /// is no error of its own: whoever asked says what it means.
     fn failed(&self, key: &str, error: google_cloud_storage::Error) -> Result<Answer> {
-        let at = format!("gs://{}/{}", self.name, self.key(key));
-        match answer(&error) {
-            // Cloud Storage says this of an object that is not there, to one
-            // who may not list the bucket.
-            Answer::Denied if self.anonymous => Ok(Answer::Missing),
-            Answer::Denied => Err(Error::AccessDenied(at)),
-            Answer::Other => Err(Error::Io(io::Error::other(format!("{at}: {error}")))),
-            answer => Ok(answer),
-        }
+        failed_at(&self.at(key), self.anonymous, error)
+    }
+
+    /// The address of the object under `key`.
+    fn at(&self, key: &str) -> String {
+        format!("gs://{}/{}", self.name, self.key(key))
     }
 
     fn writable(&self) -> Result<()> {
@@ -364,9 +478,13 @@ impl GcsStore {
             }
         };
         let generation = found.object().generation;
+        let at = self.at(key);
+        let mut written = 0u64;
         while let Some(bytes) = found.next().await {
-            let bytes = bytes.map_err(|error| Error::Io(io::Error::other(error.to_string())))?;
-            to.write_all(&bytes)?;
+            let bytes = bytes.map_err(|error| read_failed(&at, written, &error))?;
+            to.write_all(&bytes)
+                .map_err(|error| not_taken(&at, written, error))?;
+            written += bytes.len() as u64;
         }
         Ok(Got::Found(Some(Tag(generation.to_string()))))
     }
@@ -474,11 +592,8 @@ impl Store for GcsStore {
             },
         };
         self.runtime.block_on(async {
-            match self.put(key, from, Some(only), meta).await? {
-                // the condition did not hold, or the object has gone
-                Answer::Unmet | Answer::Missing | Answer::Unchanged => Ok(Wrote::Conflict),
-                _ => Ok(Wrote::Written),
-            }
+            let answer = self.put(key, from, Some(only), meta).await?;
+            conditional(&self.at(key), *when == When::Absent, answer)
         })
     }
 
@@ -536,38 +651,42 @@ impl Store for GcsStore {
     fn list(&self, prefix: &Prefix) -> Result<Vec<Object>> {
         self.runtime.block_on(async {
             let mut objects = Vec::new();
-            let mut items = self
+            let mut pages = self
                 .control
                 .list_objects()
                 .set_parent(&self.bucket)
                 .set_prefix(self.key(prefix))
-                .by_item();
-            while let Some(item) = items.next().await {
-                let object = match item {
-                    Ok(object) => object,
+                .by_page();
+            let mut first = true;
+            while let Some(page) = pages.next().await {
+                let page = match page {
+                    Ok(page) => page,
                     Err(error) => {
-                        self.unread(prefix, error)?;
+                        page_failed(&self.at(prefix), self.anonymous, first, error)?;
                         return Ok(objects);
                     }
                 };
-                // what the bucket has under a name that is no key is no
-                // object of the store
-                let Some(key) = object
-                    .name
-                    .strip_prefix(&self.prefix)
-                    .and_then(|key| key.parse::<ObjectKey>().ok())
-                else {
-                    continue;
-                };
-                let modified = object
-                    .update_time
-                    .and_then(|at| SystemTime::try_from(at).ok())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                objects.push(Object {
-                    key,
-                    size: u64::try_from(object.size).unwrap_or(0),
-                    modified,
-                });
+                first = false;
+                for object in page.objects {
+                    // what the bucket has under a name that is no key is no
+                    // object of the store
+                    let Some(key) = object
+                        .name
+                        .strip_prefix(&self.prefix)
+                        .and_then(|key| key.parse::<ObjectKey>().ok())
+                    else {
+                        continue;
+                    };
+                    let modified = object
+                        .update_time
+                        .and_then(|at| SystemTime::try_from(at).ok())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    objects.push(Object {
+                        key,
+                        size: u64::try_from(object.size).unwrap_or(0),
+                        modified,
+                    });
+                }
             }
             objects.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(objects)
@@ -577,7 +696,110 @@ impl Store for GcsStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, refuses_a_read};
+    use super::{Answer, cannot_be_got, conditional, failed_at, page_failed, refuses_a_read};
+    use crate::Wrote;
+    use google_cloud_auth::errors::CredentialsError;
+    use google_cloud_gax::error::rpc::{Code, Status};
+
+    /// What Cloud Storage answers with, as the client has it.
+    fn answered(code: Code) -> google_cloud_storage::Error {
+        google_cloud_storage::Error::service(Status::default().set_code(code))
+    }
+
+    /// A listing is whole or an error: a page after the first that fails is
+    /// an error, whatever it failed with, and is not the end of the list.
+    #[test]
+    fn a_page_after_the_first_that_fails_is_an_error() {
+        let at = "gs://bucket/a/";
+        page_failed(at, false, true, answered(Code::NotFound)).unwrap();
+        page_failed(at, true, true, answered(Code::PermissionDenied)).unwrap();
+        let error = page_failed(at, false, true, answered(Code::PermissionDenied)).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+        for (anonymous, code) in [
+            (false, Code::NotFound),
+            (true, Code::NotFound),
+            (true, Code::PermissionDenied),
+            (true, Code::FailedPrecondition),
+            (false, Code::Unavailable),
+        ] {
+            let error = page_failed(at, anonymous, false, answered(code)).unwrap_err();
+            assert_eq!(error.code(), "io", "{code:?}");
+            assert!(error.to_string().contains(at), "{error}");
+            assert!(error.to_string().contains("part of the listing"), "{error}");
+        }
+        let error = page_failed(at, false, false, answered(Code::PermissionDenied)).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+    }
+
+    /// Where the condition is that there is no object, what is not found is
+    /// the bucket: an error, and not a condition that did not hold.
+    #[test]
+    fn a_write_on_a_condition_to_a_bucket_that_is_gone_is_an_error() {
+        let at = "gs://gone/a/one";
+        let error = conditional(at, true, Answer::Missing).unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.to_string().contains(at), "{error}");
+        assert!(
+            error.to_string().contains("bucket does not exist"),
+            "{error}"
+        );
+        // the object's own
+        assert_eq!(
+            conditional(at, true, Answer::Unmet).unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(
+            conditional(at, false, Answer::Unmet).unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(
+            conditional(at, false, Answer::Missing).unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(
+            conditional(at, true, Answer::Other).unwrap(),
+            Wrote::Written
+        );
+    }
+
+    /// Credentials that stop being good while a store is used are said with
+    /// why, and not with the address alone.
+    #[test]
+    fn credentials_that_fail_say_why() {
+        let lost = CredentialsError::from_msg(false, "the token could not be renewed");
+        let error = google_cloud_storage::Error::authentication(lost);
+        let error = failed_at("gs://bucket/a/one", false, error).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+        let said = error.to_string();
+        assert!(said.contains("gs://bucket/a/one"), "{said}");
+        assert!(said.contains("the token could not be renewed"), "{said}");
+        // what Cloud Storage denies is said as it was
+        let error = failed_at("gs://bucket/a/one", false, answered(Code::PermissionDenied));
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "access denied: gs://bucket/a/one"
+        );
+    }
+
+    /// A metadata service that answers, and cannot give credentials now, is
+    /// not a machine that has none.
+    #[test]
+    fn credentials_that_cannot_be_got_are_not_none() {
+        // it has none: nothing answers, or what answers says there is no
+        // account
+        assert!(!cannot_be_got(None, false));
+        for status in [400, 401, 403, 404, 405] {
+            assert!(!cannot_be_got(Some(status), false), "{status}");
+            assert!(!cannot_be_got(Some(status), true), "{status}");
+        }
+        // it has them, and they could not be got
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(cannot_be_got(Some(status), false), "{status}");
+            assert!(cannot_be_got(Some(status), true), "{status}");
+        }
+        // a machine that names its metadata service has one
+        assert!(cannot_be_got(None, true));
+    }
 
     /// A read that Cloud Storage refuses as if a condition had not held is
     /// said to one with credentials, and is no object to one with none.

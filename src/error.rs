@@ -65,3 +65,24 @@ pub(crate) fn io_at(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> Er
         ))
     }
 }
+
+/// The error of a read of the object at `at` that failed part of the way:
+/// what it was reading, how many bytes of it had been written to whoever
+/// reads, and why it stopped.
+#[cfg(any(feature = "https", feature = "s3", feature = "gcs", feature = "azure"))]
+pub(crate) fn read_failed(at: &str, written: u64, why: &dyn std::fmt::Display) -> Error {
+    Error::Io(std::io::Error::other(format!(
+        "{at}: the read failed after {written} bytes were written: {why}"
+    )))
+}
+
+/// The error of what was read of the object at `at` not being taken by
+/// whoever reads it, after `written` bytes were: `error`, saying what was
+/// being read.
+#[cfg(any(feature = "https", feature = "s3", feature = "gcs", feature = "azure"))]
+pub(crate) fn not_taken(at: &str, written: u64, error: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        error.kind(),
+        format!("{at}: what was read could not be written, after {written} bytes were: {error}"),
+    ))
+}

@@ -64,6 +64,16 @@ version or its digest in it, is read and written plainly.
 What a store answers is said outright, and not left to be read out of a number or a missing
 value:
 
+- **A listing is whole or an error.** What a store lists is every object it has under the
+  prefix, or nothing and an error: a bucket gives a listing a page at a time, and a page after
+  the first that cannot be had is an error, whatever it failed with, and is not the end of the
+  list. Only before anything is listed is there no bucket, or a bucket that forbids a reader
+  with no credentials, a listing of nothing.
+- **A read that fails part of the way says where it was:** the address of the object it was
+  reading, and how many bytes of it had been written to whoever reads, where the store had
+  begun to write. So does a read that stops because whoever reads takes no more. What was
+  written stays written: a read is taken up again from there, where the object does not
+  change.
 - **Reading an object that changes** gives one of three: there is none; it is the version that
   is known, and was not read; or it was found, with its version where the store says one.
 - **A version that is not said.** A store that does not say which version an object is, as a
@@ -201,13 +211,39 @@ may.
 |---|---|
 | `invalid-store` | where a store is said to be is not somewhere one can be: a URL of another kind, one with a user, a query or a fragment, a bucket that does not exist, or a kind of store the program was built without |
 | `invalid-key` | text is not the key of an object, or not what keys begin with |
-| `access-denied` | a store refused what was asked of it: whoever asks may not, or has credentials that cannot be used |
+| `access-denied` | a store refused what was asked of it: whoever asks may not, or has credentials that cannot be used, or has credentials that could not be got |
 | `no-credentials` | something was asked that needs credentials, and the machine has none: a store that is read as anybody may read it is not written |
 | `invalid-metadata` | what is said of an object when it is written has a name or a value that no store keeps as it is given |
 | `unsupported` | a store cannot do what was asked of it, whoever asks: a directory cannot hold an object that is named as a folder, nor one under a name it keeps for itself |
 | `io` | reading or writing failed; the message names what it was at: a file, a directory or the address of an object |
 
 A URL that has a user in it is not written back in an error, since the user may be a secret.
+
+### Credentials that are not there, and credentials that cannot be got
+
+A bucket is used with what the machine has for credentials, where none are given. What the
+machine has is one of three, and they are not taken for each other:
+
+- **None.** Nothing on the machine says who asks: nothing in its environment, no file, and no
+  metadata service that gives it an account. The store is read as anybody may read it, and
+  writing is `no-credentials`. A machine with none is not made to wait for long to find that
+  out, and it is no error: what is public is read from anywhere.
+- **Credentials.** The store is used with them.
+- **Credentials that cannot be got, or cannot be used:** `access-denied`, when the store is
+  made. Something says that the machine has credentials, and they could not be had: a profile
+  that is named and is not there, a role that cannot be taken, a token that has run out and
+  cannot be renewed, a metadata service that answers that it cannot say now. The store is not
+  read as anybody may read it, because to a reader with no credentials a bucket that forbids
+  is a bucket with nothing in it, and a failure that passes would read as an object that is
+  not there.
+
+What says that a machine has credentials is said under each store. Where a store's client does
+not tell the two apart, that is said there too: a metadata service that cannot be reached at
+all, with nothing on the machine that names it, is a machine that is not in that cloud, and has
+none.
+
+Credentials that stop being good while a store is used, as a token that cannot be renewed, are
+`access-denied` from what was asked then, with why.
 
 ### Where a store is
 
@@ -436,10 +472,27 @@ A store can be kept in a bucket of AWS's S3, and read and written there.
   - A machine with none reads as anybody may, and writing is `no-credentials`.
   - A machine with credentials that cannot be used, such as ones that have run out, is
     `access-denied`. They are not taken for none.
+  - **What AWS's client finds none in,** it finds none in: the environment, the profile, a web
+    identity, the container's credentials, and the metadata service of a machine at AWS. What
+    it says could not be had, a role that cannot be taken, a token that cannot be renewed, a
+    metadata service that answers with an error, is `access-denied`.
+  - **What says that the machine has credentials,** where the client finds none: any of
+    `AWS_PROFILE`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+    `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and
+    `AWS_CONTAINER_CREDENTIALS_FULL_URI`, set and not empty. The client takes a profile that
+    is named and is not there, and half of a pair of keys, for none: here that is
+    `access-denied`, and the error names what was set.
+  - **What is not told apart:** a metadata service that cannot be reached at all is, to the
+    client, a machine that is not at AWS. A machine at AWS whose metadata service does not
+    answer, and that has nothing else, is read as having none.
 - **The version of an object** is its `ETag`. An object is written with `If-None-Match: *` on
   the condition that there is none and `If-Match` on the condition that it is a version, and S3
   refuses the write if that does not hold: `412`, or `409` where another write of the object
   was under way, or `404` where the object has gone.
+- **A bucket that is gone is not a condition that did not hold.** A write on a condition that
+  S3 answers `404` to with the code `NoSuchBucket` is `io`, and names the bucket. So is any
+  `404` where the condition is that there is no object: there is none to be gone. Nothing will
+  make such a condition hold, and it is not answered as one that may hold the next time.
 - **What S3 answers:** `404` is no object. `403` is no object to a reader with no credentials,
   since that is what S3 answers for a key that is not there to one who may not list the bucket,
   and `access-denied` to one with credentials. So a reader with credentials needs to be allowed
@@ -447,7 +500,12 @@ A store can be kept in a bucket of AWS's S3, and read and written there.
 - **What may be needed:** to read, getting objects and listing the bucket. To write, also
   putting and deleting objects.
 - **An object larger than 64 MiB** is written in parts of 32 MiB. If that fails, what was sent
-  is aborted. An object that is written on a condition is written in one request.
+  is aborted.
+- **An object that is written in parts is written on a condition as any other is.** The
+  condition is said when the parts are made one object, with the same `If-None-Match: *` or
+  `If-Match`, and S3 holds the whole to it. Whether it holds is asked before the parts are
+  sent, so that one that does not is not sent them to find that out. Where it does not hold by
+  the end, what was sent is aborted, and that is a conflict.
 - **The media type** is the object's `Content-Type`.
 - **An object is read from an offset** with `Range: bytes=N-`, and `416` is an object that ends
   at the offset or before it.
@@ -492,12 +550,29 @@ store an S3 bucket is, with the same objects under the same keys.
   5. the managed identity of a machine at Azure, which is asked for and waited for briefly.
   - A machine with none of them reads as anybody may, and writing is `no-credentials`.
   - A machine with credentials that cannot be used is `access-denied`. They are not taken for
-    none.
+    none. Each of the first four says that the machine has credentials: one of them that is
+    there and cannot be made good is `access-denied`.
+  - **The identity of a machine** is asked of its metadata service for three seconds. One
+    that answers `408`, `410`, `429` or `5xx` has an identity and cannot give a token now:
+    `access-denied`. One that answers `400` says that the machine has no identity, and it has
+    none. Anything else that answers is not Azure's, whose address another cloud's metadata
+    service has too, and the machine has none.
+  - **What is not told apart:** a metadata service that does not answer in that time is a
+    machine that is not at Azure. A machine at Azure whose metadata service does not answer,
+    and that has nothing else, is read as having none.
+  - **Credentials that fail while a store is used** are `access-denied` with what Microsoft
+    answered, which has no token and no secret in it.
   - Whoever writes needs the role "Storage Blob Data Contributor" on the container: being the
     owner of the storage account does not give it.
 - **The version of an object** is its ETag. An object is written on the condition that there is
   none, or that it has the ETag that was read, and Blob Storage refuses the write if that does
   not hold.
+- **A container that is gone is not a condition that did not hold.** A write on a condition
+  that Blob Storage answers `404` to with the code `ContainerNotFound` is `io`. So is any `404`
+  where the condition is that there is no object. A `404` with another code, on the condition
+  that the object is a version, is the object that has gone: a conflict.
+- **An object that is large is written on a condition as any other is:** Microsoft's client
+  sends it in blocks, and says the condition when the blocks are made one blob.
 - **What Blob Storage answers:** not found is no object. Denied is no object to a reader with
   no credentials, and `access-denied` to one with credentials. A write or a delete on no
   condition that Blob Storage refuses as if a condition had not held, `409` or `412`, as of a
@@ -538,12 +613,31 @@ store an S3 bucket is, with the same objects under the same keys.
   - A machine with none reads as anybody may, and writing is `no-credentials`. One has none
     where no file says who is asking and nothing answers for an account of the machine's own.
   - A machine with credentials that cannot be used is `access-denied`. They are not taken for
-    none.
+    none. A file that says who is asking, and cannot be used, is `access-denied`.
+  - **The account of a machine** is asked of its metadata service for three seconds, where no
+    file says who is asking. One that answers `408`, `429` or `5xx` has an account and cannot
+    give a token now: `access-denied`. One that answers `404`, or anything else, says that the
+    machine has no account, and it has none.
+  - **What says that the machine has a metadata service:** `GCE_METADATA_HOST`, set and not
+    empty, which is where Google's client then asks. With it, a service that does not answer,
+    or cannot be reached, is `access-denied`.
+  - **What is not told apart:** without it, a metadata service that does not answer or cannot
+    be reached is a machine that is not at Google. A machine at Google whose metadata service
+    does not answer, and that has nothing else, is read as having none.
+  - **Credentials that fail while a store is used** are `access-denied` with what Google's
+    client says of it, which has no token in it.
 - **The version of an object** is its generation, the number Cloud Storage gives each version
   of an object, written as a decimal number. An object is written on the condition that there
   is none, or that it is the generation that was read, and Cloud Storage refuses the write if
   that does not hold. A version that is not a number above zero is one the object is not, and
   Cloud Storage is not asked: it reads the generation 0 as there being no object.
+- **A bucket that is gone is not a condition that did not hold.** A write on the condition that
+  there is no object, which Cloud Storage answers as not found, is `io`: there is no object to
+  be gone, and what is not found is the bucket. On the condition that the object is a
+  generation, not found is the object that has gone, a conflict: Cloud Storage does not say
+  there which of the two is not found.
+- **An object that is large is written on a condition as any other is:** the condition is
+  part of the one write that Google's client sends in parts.
 - **What Cloud Storage answers:** not found is no object. Denied is no object to a reader with
   no credentials, and `access-denied` to one with credentials. A read, a size or a listing that
   Cloud Storage refuses as if a condition had not held is `io` to a reader with credentials,
@@ -563,6 +657,20 @@ store an S3 bucket is, with the same objects under the same keys.
 - **The `Cache-Control`** that was said is the object's, and it has none where none was said.
 - **Metadata** is the object's custom metadata, each name as it is. Cloud Storage answers a
   name as the header `x-goog-meta-<name>`. A copy keeps it.
+
+### What is fixed
+
+Nothing about a bucket is configured, and so where a bucket is reached is fixed. That is a
+limit, and is stated as one:
+
+- **S3 is AWS's, in the partition that `s3.amazonaws.com` is in.** The region of a bucket is
+  asked there. A bucket in another partition, as the ones of China and of the United States'
+  government are, is not found, and neither is a store that speaks S3's protocol and is not
+  S3.
+- **Blob Storage is Azure's public cloud:** a container is at
+  `account.blob.core.windows.net`. A storage account of another of Azure's clouds is not
+  reached.
+- **Cloud Storage is Google's own,** at the address its client has.
 
 ### Calling a store
 

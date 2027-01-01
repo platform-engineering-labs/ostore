@@ -40,8 +40,14 @@ ostore = { git = "https://github.com/platform-engineering-labs/ostore", features
 ```
 
 A bucket is used with the credentials the machine has, as each cloud's own tools find them. A
-machine with none reads what anybody may read, and does not write. Credentials can also be
-given: see `S3Credentials`, `GcsCredentials`, `AzureCredentials` and `HttpAuth`.
+machine with none reads what anybody may read, and does not write. A machine whose credentials
+are configured and cannot be got is an error, `access-denied`, and is not read as one with
+none. Credentials can also be given: see `S3Credentials`, `GcsCredentials`, `AzureCredentials`
+and `HttpAuth`.
+
+Where a bucket is reached is fixed, and nothing configures it: S3 is AWS's commercial
+partition (not China, not GovCloud, and not another store that speaks S3's protocol), and Blob
+Storage is Azure's public cloud (`account.blob.core.windows.net`).
 
 ## Use
 

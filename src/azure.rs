@@ -20,7 +20,10 @@
 use crate::key::{ObjectKey, Prefix};
 use crate::location::{self, shown};
 use crate::store::{Got, Meta, Object, Size, Source, Store, Tag, When, Wrote};
-use crate::{Error, Result, error::io_at};
+use crate::{
+    Error, Result,
+    error::{io_at, not_taken, read_failed},
+};
 use azure_core::{
     credentials::{Secret, TokenCredential},
     http::{Etag, RequestContent, Url},
@@ -155,6 +158,110 @@ fn answer(error: &azure_core::Error) -> Answer {
     }
 }
 
+/// What a request that failed is, at the address `at`, where `Ok(answer)`
+/// is an answer that is no error of its own.
+fn failed_at(at: &str, anonymous: bool, error: azure_core::Error) -> Result<Answer> {
+    match answer(&error) {
+        // Blob Storage says this of an object that is not there, to one
+        // who may not list the container.
+        Answer::Denied if anonymous => Ok(Answer::Missing),
+        // Credentials that could not be made good when the request was
+        // made, as a token that could not be renewed: why is kept. It is
+        // what the client says of it, which is what Microsoft answered and
+        // has no token and no secret in it.
+        Answer::Denied if error.http_status().is_none() => {
+            Err(Error::AccessDenied(format!("{at}: {error}")))
+        }
+        Answer::Denied => Err(Error::AccessDenied(at.to_string())),
+        Answer::Other => Err(Error::Io(io::Error::other(format!("{at}: {error}")))),
+        answer => Ok(answer),
+    }
+}
+
+/// What a page of a listing that failed is: the `first`, or one after it.
+fn page_failed(at: &str, anonymous: bool, first: bool, error: azure_core::Error) -> Result<()> {
+    if first {
+        // where there is no container there is nothing, and what is
+        // forbidden to a reader with no credentials is not there
+        if refuses_a_read(answer(&error), anonymous) {
+            return Err(Error::Io(io::Error::other(format!("{at}: {error}"))));
+        }
+        return failed_at(at, anonymous, error).map(|_| ());
+    }
+    // A listing is whole or an error: what was gathered is not the list,
+    // whatever the page that is missing failed with.
+    match answer(&error) {
+        Answer::Denied if !anonymous => failed_at(at, anonymous, error).map(|_| ()),
+        _ => Err(Error::Io(io::Error::other(format!(
+            "{at}: a part of the listing could not be read, after its beginning was: {error}"
+        )))),
+    }
+}
+
+/// What a write on a condition that was answered with `answer` did, of the
+/// object at `at`: `absent` is that the condition was that there is none.
+fn conditional(at: &str, absent: bool, answer: Answer) -> Result<Wrote> {
+    match answer {
+        // Where the condition is that there is no object, there is none to
+        // be gone: what is not found is the container. Nothing will make
+        // that condition hold, and it is not said to be one that did not.
+        Answer::Missing if absent => Err(gone(at)),
+        // the condition did not hold, or the object has gone
+        Answer::Unmet | Answer::Missing | Answer::Unchanged => Ok(Wrote::Conflict),
+        _ => Ok(Wrote::Written),
+    }
+}
+
+/// What writing the object at `at` is, where its container is not there.
+fn gone(at: &str) -> Error {
+    Error::Io(io::Error::other(format!(
+        "{at}: the container does not exist"
+    )))
+}
+
+/// Whether `error` is that the container is not there, which Blob Storage
+/// says by name.
+fn container_gone(error: &azure_core::Error) -> bool {
+    match error.kind() {
+        azure_core::error::ErrorKind::HttpResponse {
+            status, error_code, ..
+        } => u16::from(*status) == 404 && error_code.as_deref() == Some("ContainerNotFound"),
+        _ => false,
+    }
+}
+
+/// Whether an identity of the machine's own that could not be had, with
+/// `error`, is one it has and that could not be got, and not one it does
+/// not have.
+fn cannot_be_got(error: &azure_core::Error) -> bool {
+    // It answered that it cannot say now: it is changing, it is asked too
+    // much, or it has failed. A machine that has no identity is answered
+    // that none is assigned, 400, and anything else that answers so is not
+    // the service: another cloud's has the same address. Where nothing
+    // answers, the machine is not at Azure.
+    matches!(machine_answered(error), Some(408 | 410 | 429 | 500..=599))
+}
+
+/// The status a metadata service answered with, where asking it for a
+/// token failed with `error` and it was one that answered: the client says
+/// that a credential failed, and what it failed with is under that.
+fn machine_answered(error: &azure_core::Error) -> Option<u16> {
+    if let Some(status) = error.http_status() {
+        return Some(u16::from(status));
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(inner) = source {
+        if let Some(status) = inner
+            .downcast_ref::<azure_core::Error>()
+            .and_then(|error| error.http_status())
+        {
+            return Some(u16::from(status));
+        }
+        source = inner.source();
+    }
+    None
+}
+
 /// A name of metadata as Blob Storage has it. Blob Storage takes letters,
 /// digits and `_` in a name, and no `-`: each `-` is written `_`. So the
 /// name `docker-content-digest` is kept as `docker_content_digest`, and is
@@ -228,13 +335,18 @@ impl AzureStore {
         // Credentials are asked for now, so that having none is known, and
         // having ones that cannot be used is said and not taken for none.
         let found: Option<Arc<dyn TokenCredential>> = runtime.block_on(async {
-            let usable = |credential: Arc<dyn TokenCredential>, limit: Duration| async move {
-                let asked = credential.get_token(&[SCOPE], None);
-                match tokio::time::timeout(limit, asked).await {
+            // why a credential could not be had, and the error it failed
+            // with where asking for it failed
+            let asked = |credential: Arc<dyn TokenCredential>, limit: Duration| async move {
+                let token = credential.get_token(&[SCOPE], None);
+                match tokio::time::timeout(limit, token).await {
                     Ok(Ok(_)) => Ok(credential),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err("no answer when asking for credentials".to_string()),
+                    Ok(Err(error)) => Err((error.to_string(), Some(error))),
+                    Err(_) => Err(("no answer when asking for credentials".to_string(), None)),
                 }
+            };
+            let usable = |credential: Arc<dyn TokenCredential>, limit: Duration| async move {
+                asked(credential, limit).await.map_err(|(why, _)| why)
             };
             let secret = |tenant: &str, client: String, secret: String| {
                 built(
@@ -285,7 +397,18 @@ impl AzureStore {
                 // that does not answer is no credentials, and the store is
                 // read as anybody may read it.
                 None => match ManagedIdentityCredential::new(None) {
-                    Ok(machine) => Ok::<_, Error>(usable(machine, ASKING).await.ok()),
+                    Ok(machine) => match asked(machine, ASKING).await {
+                        Ok(found) => Ok::<_, Error>(Some(found)),
+                        // But a machine whose metadata service says that it
+                        // cannot give a token now has an identity, and it
+                        // could not be got: that is said, and is not taken
+                        // for having none.
+                        Err((why, Some(error))) if cannot_be_got(&error) => Err(denied(format!(
+                            "the identity of this machine could not be got from its metadata \
+                             service: {why}"
+                        ))),
+                        Err(_) => Ok(None),
+                    },
                     Err(_) => Ok(None),
                 },
             }
@@ -325,17 +448,7 @@ impl AzureStore {
     /// What a request that failed is, where `Ok(answer)` is an answer that
     /// is no error of its own: whoever asked says what it means.
     fn failed(&self, key: &str, error: azure_core::Error) -> Result<Answer> {
-        match answer(&error) {
-            // Blob Storage says this of an object that is not there, to one
-            // who may not list the container.
-            Answer::Denied if self.anonymous => Ok(Answer::Missing),
-            Answer::Denied => Err(Error::AccessDenied(self.at(key))),
-            Answer::Other => Err(Error::Io(io::Error::other(format!(
-                "{}: {error}",
-                self.at(key)
-            )))),
-            answer => Ok(answer),
-        }
+        failed_at(&self.at(key), self.anonymous, error)
     }
 
     fn writable(&self) -> Result<()> {
@@ -409,6 +522,9 @@ impl AzureStore {
             {
                 Err(self.refused(key, &error))
             }
+            // A container that is not there is no condition that did not
+            // hold: Blob Storage says which it is by name.
+            Err(error) if when.is_some() && container_gone(&error) => Err(gone(&self.at(key))),
             Err(error) => self.failed(key, error),
         }
     }
@@ -448,11 +564,13 @@ impl AzureStore {
         };
         let tag = found.properties.etag.map(|etag| Tag(etag.to_string()));
         let mut body = found.body;
+        let at = self.at(key);
+        let mut written = 0u64;
         while let Some(bytes) = body.next().await {
-            let bytes = bytes.map_err(|error| {
-                Error::Io(io::Error::other(format!("{}: {error}", self.at(key))))
-            })?;
-            to.write_all(&bytes)?;
+            let bytes = bytes.map_err(|error| read_failed(&at, written, &error))?;
+            to.write_all(&bytes)
+                .map_err(|error| not_taken(&at, written, error))?;
+            written += bytes.len() as u64;
         }
         Ok(Got::Found(tag))
     }
@@ -556,11 +674,8 @@ impl Store for AzureStore {
             return Ok(Wrote::Conflict);
         }
         self.runtime.block_on(async {
-            match self.put(key, from, Some(when), meta).await? {
-                // the condition did not hold, or the object has gone
-                Answer::Unmet | Answer::Missing | Answer::Unchanged => Ok(Wrote::Conflict),
-                _ => Ok(Wrote::Written),
-            }
+            let answer = self.put(key, from, Some(when), meta).await?;
+            conditional(&self.at(key), *when == When::Absent, answer)
         })
     }
 
@@ -647,39 +762,44 @@ impl Store for AzureStore {
                 prefix: Some(self.key(prefix)),
                 ..Default::default()
             };
-            let mut items = match self.container.list_blobs(Some(options)) {
-                Ok(items) => items,
+            let at = self.at(prefix);
+            let mut pages = match self.container.list_blobs(Some(options)) {
+                Ok(items) => items.into_pages(),
                 Err(error) => {
-                    self.unread(prefix, error)?;
+                    page_failed(&at, self.anonymous, true, error)?;
                     return Ok(objects);
                 }
             };
-            while let Some(item) = items.next().await {
-                let blob = match item {
-                    Ok(blob) => blob,
+            let mut first = true;
+            while let Some(page) = pages.next().await {
+                let page = match page.and_then(|page| page.into_model()) {
+                    Ok(page) => page,
                     Err(error) => {
-                        self.unread(prefix, error)?;
+                        page_failed(&at, self.anonymous, first, error)?;
                         return Ok(objects);
                     }
                 };
-                // what the container has under a name that is no key is no
-                // object of the store
-                let Some(key) = blob
-                    .name
-                    .as_deref()
-                    .and_then(|name| name.strip_prefix(&self.prefix))
-                    .and_then(|key| key.parse::<ObjectKey>().ok())
-                else {
-                    continue;
-                };
-                let properties = blob.properties.unwrap_or_default();
-                objects.push(Object {
-                    key,
-                    size: properties.content_length.unwrap_or(0),
-                    modified: properties
-                        .last_modified
-                        .map_or(SystemTime::UNIX_EPOCH, SystemTime::from),
-                });
+                first = false;
+                for blob in page.blob_items {
+                    // what the container has under a name that is no key is
+                    // no object of the store
+                    let Some(key) = blob
+                        .name
+                        .as_deref()
+                        .and_then(|name| name.strip_prefix(&self.prefix))
+                        .and_then(|key| key.parse::<ObjectKey>().ok())
+                    else {
+                        continue;
+                    };
+                    let properties = blob.properties.unwrap_or_default();
+                    objects.push(Object {
+                        key,
+                        size: properties.content_length.unwrap_or(0),
+                        modified: properties
+                            .last_modified
+                            .map_or(SystemTime::UNIX_EPOCH, SystemTime::from),
+                    });
+                }
             }
             objects.sort_by(|a, b| a.key.cmp(&b.key));
             Ok(objects)
@@ -689,7 +809,11 @@ impl Store for AzureStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{Answer, answer, name_from, name_to, refuses_a_read};
+    use super::{
+        Answer, answer, cannot_be_got, conditional, container_gone, failed_at, name_from, name_to,
+        page_failed, refuses_a_read,
+    };
+    use crate::Wrote;
     use azure_core::{error::ErrorKind, http::StatusCode};
     use std::path::PathBuf;
 
@@ -857,5 +981,151 @@ mod tests {
             assert!(!refuses_a_read(answered(status), true), "{status}");
         }
         assert_eq!(answered(StatusCode::NotFound), Answer::Missing);
+    }
+
+    /// What Blob Storage answers with, as the client has it: a status, and
+    /// the code it names what is wrong by.
+    fn refused(status: StatusCode, code: Option<&str>) -> azure_core::Error {
+        let kind = ErrorKind::HttpResponse {
+            status,
+            error_code: code.map(str::to_string),
+            raw_response: None,
+        };
+        azure_core::Error::with_message(kind, "refused")
+    }
+
+    /// A listing is whole or an error: a page after the first that fails is
+    /// an error, whatever it failed with, and is not the end of the list.
+    #[test]
+    fn a_page_after_the_first_that_fails_is_an_error() {
+        let at = "az://account/container/a/";
+        page_failed(at, false, true, refused(StatusCode::NotFound, None)).unwrap();
+        page_failed(at, true, true, refused(StatusCode::Forbidden, None)).unwrap();
+        let error = page_failed(at, false, true, refused(StatusCode::Forbidden, None)).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+        for (anonymous, status) in [
+            (false, StatusCode::NotFound),
+            (true, StatusCode::NotFound),
+            (true, StatusCode::Forbidden),
+            (true, StatusCode::Conflict),
+            (false, StatusCode::ServiceUnavailable),
+        ] {
+            let error = page_failed(at, anonymous, false, refused(status, None)).unwrap_err();
+            assert_eq!(error.code(), "io", "{status}");
+            assert!(error.to_string().contains(at), "{error}");
+            assert!(error.to_string().contains("part of the listing"), "{error}");
+        }
+        let error =
+            page_failed(at, false, false, refused(StatusCode::Forbidden, None)).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+    }
+
+    /// A container that is gone is an error, and is not a condition that
+    /// did not hold: nothing will make it hold.
+    #[test]
+    fn a_write_on_a_condition_to_a_container_that_is_gone_is_an_error() {
+        let at = "az://account/gone/a/one";
+        assert!(container_gone(&refused(
+            StatusCode::NotFound,
+            Some("ContainerNotFound")
+        )));
+        assert!(!container_gone(&refused(
+            StatusCode::NotFound,
+            Some("BlobNotFound")
+        )));
+        assert!(!container_gone(&refused(StatusCode::NotFound, None)));
+        assert!(!container_gone(&refused(
+            StatusCode::Conflict,
+            Some("ContainerNotFound")
+        )));
+        // where the condition is that there is no object, what is not found
+        // is the container
+        let error = conditional(at, true, Answer::Missing).unwrap_err();
+        assert_eq!(error.code(), "io");
+        assert!(error.to_string().contains(at), "{error}");
+        assert!(
+            error.to_string().contains("container does not exist"),
+            "{error}"
+        );
+        // the object's own
+        assert_eq!(
+            conditional(at, true, Answer::Unmet).unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(
+            conditional(at, false, Answer::Unmet).unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(
+            conditional(at, false, Answer::Missing).unwrap(),
+            Wrote::Conflict
+        );
+        assert_eq!(
+            conditional(at, true, Answer::Other).unwrap(),
+            Wrote::Written
+        );
+    }
+
+    /// Credentials that stop being good while a store is used are said with
+    /// why, and not with the address alone.
+    #[test]
+    fn credentials_that_fail_say_why() {
+        let lost = azure_core::Error::with_message(
+            ErrorKind::Credential,
+            "AADSTS700082: the refresh token has expired",
+        );
+        let error = failed_at("az://account/container/a/one", false, lost).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+        let said = error.to_string();
+        assert!(said.contains("az://account/container/a/one"), "{said}");
+        assert!(said.contains("the refresh token has expired"), "{said}");
+        // what Blob Storage denies is said as it was
+        let denied = refused(StatusCode::Forbidden, Some("AuthorizationFailure"));
+        let error = failed_at("az://account/container/a/one", false, denied).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "access denied: az://account/container/a/one"
+        );
+    }
+
+    /// A metadata service that answers that it cannot say now is not a
+    /// machine that has no identity.
+    #[test]
+    fn an_identity_that_cannot_be_got_is_not_none() {
+        // it has none: the service says so, or what answers is not the
+        // service, or nothing answers
+        for status in [
+            StatusCode::BadRequest,
+            StatusCode::Unauthorized,
+            StatusCode::Forbidden,
+            StatusCode::NotFound,
+            StatusCode::MethodNotAllowed,
+        ] {
+            assert!(!cannot_be_got(&refused(status, None)), "{status}");
+        }
+        let unreachable = azure_core::Error::with_message(ErrorKind::Io, "no route to host");
+        assert!(!cannot_be_got(&unreachable));
+        // it has one, and it could not be got: the client says that a
+        // credential failed, and what it failed with is under that
+        let wrapped = |status| {
+            azure_core::Error::with_error(
+                ErrorKind::Credential,
+                refused(status, None),
+                "ManagedIdentityCredential authentication failed.",
+            )
+        };
+        assert!(cannot_be_got(&wrapped(StatusCode::ServiceUnavailable)));
+        assert!(!cannot_be_got(&wrapped(StatusCode::BadRequest)));
+        for status in [
+            StatusCode::RequestTimeout,
+            StatusCode::Gone,
+            StatusCode::TooManyRequests,
+            StatusCode::InternalServerError,
+            StatusCode::BadGateway,
+            StatusCode::ServiceUnavailable,
+            StatusCode::GatewayTimeout,
+        ] {
+            assert!(cannot_be_got(&refused(status, None)), "{status}");
+        }
     }
 }

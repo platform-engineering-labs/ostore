@@ -15,12 +15,15 @@
 use crate::key::{ObjectKey, Prefix};
 use crate::location::{self, shown};
 use crate::store::{Got, Meta, Object, Size, Source, Store, Tag, When, Wrote};
-use crate::{Error, Result, error::io_at};
+use crate::{
+    Error, Result,
+    error::{io_at, not_taken, read_failed},
+};
 use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_s3::{
     Client,
     config::{Credentials, ProvideCredentials, Region},
-    error::SdkError,
+    error::{ProvideErrorMetadata, SdkError},
     operation::head_object::HeadObjectOutput,
     primitives::{ByteStream, Length},
     types::{CompletedMultipartUpload, CompletedPart},
@@ -144,9 +147,21 @@ impl S3Store {
         };
         let anonymous = match found {
             Ok(_) => false,
-            Err(CredentialsError::CredentialsNotLoaded(_))
+            // Nothing on the machine says who asks: it has none, and the
+            // store is read as anybody may read it. But where something
+            // says that it has credentials, and none were loaded, they could
+            // not be got: that is said, and is not taken for having none.
+            Err(none @ CredentialsError::CredentialsNotLoaded(_))
                 if credentials == S3Credentials::Ambient =>
             {
+                let var = |name: &str| std::env::var(name).ok();
+                if let Some(named) = configured(&var) {
+                    return Err(Error::AccessDenied(format!(
+                        "{url}: {named} says that this machine has credentials, and none could \
+                         be loaded: {}",
+                        aws_sdk_s3::error::DisplayErrorContext(&none)
+                    )));
+                }
                 config = runtime.block_on(loader().no_credentials().load());
                 true
             }
@@ -172,18 +187,12 @@ impl S3Store {
         key: &str,
         error: SdkError<E>,
     ) -> Result<Option<()>> {
-        let at = format!("s3://{}/{}", self.bucket, self.key(key));
-        match status(&error) {
-            Some(404) => Ok(None),
-            // S3 says this of an object that is not there, to one who may
-            // not list the bucket.
-            Some(403) if self.anonymous => Ok(None),
-            Some(401 | 403) => Err(Error::AccessDenied(at)),
-            _ => {
-                let why = aws_sdk_s3::error::DisplayErrorContext(&error);
-                Err(Error::Io(io::Error::other(format!("{at}: {why}"))))
-            }
-        }
+        failed_at(&self.at(key), self.anonymous, error)
+    }
+
+    /// The address of the object under `key`.
+    fn at(&self, key: &str) -> String {
+        format!("s3://{}/{}", self.bucket, self.key(key))
     }
 
     fn writable(&self) -> Result<()> {
@@ -196,14 +205,43 @@ impl S3Store {
         }
     }
 
-    /// Write a file in parts, each read from the file as it is sent.
+    /// Write a file in parts, each read from the file as it is sent, on the
+    /// condition `when` if there is one: S3 holds the whole to it when the
+    /// parts are made one object.
     async fn write_parts(
         &self,
         key: &ObjectKey,
         from: &Path,
         size: u64,
         meta: &Meta,
-    ) -> Result<()> {
+        when: Option<&When>,
+    ) -> Result<Wrote> {
+        // A condition that does not hold now is not sent the parts to find
+        // that out at the end. That it holds at the end is S3's to say.
+        if let Some(when) = when {
+            let now = self.head(key).await?;
+            let holds = match (when, &now) {
+                (When::Absent, now) => now.is_none(),
+                (When::Is(tag), Some(now)) => now.e_tag() == Some(tag.0.as_str()),
+                (When::Is(_), None) => false,
+            };
+            if !holds {
+                return Ok(Wrote::Conflict);
+            }
+        }
+        self.send_parts(key, from, size, meta, when).await
+    }
+
+    /// Send a file in parts and make them one object, on the condition
+    /// `when` if there is one, which S3 is told when the parts are made one.
+    async fn send_parts(
+        &self,
+        key: &ObjectKey,
+        from: &Path,
+        size: u64,
+        meta: &Meta,
+        when: Option<&When>,
+    ) -> Result<Wrote> {
         let object = self.key(key);
         let failed = |why: String| {
             Error::Io(io::Error::other(format!(
@@ -257,7 +295,8 @@ impl S3Store {
                 );
                 offset += length;
             }
-            self.client
+            let request = self
+                .client
                 .complete_multipart_upload()
                 .bucket(&self.bucket)
                 .key(&object)
@@ -266,17 +305,26 @@ impl S3Store {
                     CompletedMultipartUpload::builder()
                         .set_parts(Some(parts))
                         .build(),
-                )
-                .send()
-                .await
-                .map_err(|error| {
-                    failed(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
-                })?;
-            Ok(())
+                );
+            let request = match when {
+                Some(When::Absent) => request.if_none_match("*"),
+                Some(When::Is(tag)) => request.if_match(&tag.0),
+                None => request,
+            };
+            match (request.send().await, when) {
+                (Ok(_), _) => Ok(Wrote::Written),
+                (Err(error), Some(when)) => {
+                    unwritten(&self.at(key), &self.bucket, self.anonymous, when, error)
+                }
+                (Err(error), None) => Err(failed(
+                    aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+                )),
+            }
         };
-        let done: Result<()> = sent.await;
-        if done.is_err() {
-            // what was sent of it is not left to be paid for
+        let done: Result<Wrote> = sent.await;
+        if !matches!(done, Ok(Wrote::Written)) {
+            // what was sent of it is not left to be paid for: not where it
+            // failed, and not where the condition did not hold
             let _ = self
                 .client
                 .abort_multipart_upload()
@@ -438,16 +486,119 @@ impl S3Store {
             .e_tag()
             .filter(|tag| !tag.is_empty())
             .map(|tag| Tag(tag.to_string()));
+        let at = self.at(key);
+        let mut written = 0u64;
         while let Some(bytes) = found
             .body
             .try_next()
             .await
-            .map_err(|error| Error::Io(io::Error::other(error.to_string())))?
+            .map_err(|error| body_failed(&at, written, &error))?
         {
-            to.write_all(&bytes)?;
+            to.write_all(&bytes)
+                .map_err(|error| not_taken(&at, written, error))?;
+            written += bytes.len() as u64;
         }
         Ok(Got::Found(tag))
     }
+}
+
+/// What a request that failed is, at the address `at`, where `Ok(None)` is
+/// an object that is not there.
+fn failed_at<E: std::error::Error + 'static>(
+    at: &str,
+    anonymous: bool,
+    error: SdkError<E>,
+) -> Result<Option<()>> {
+    match status(&error) {
+        Some(404) => Ok(None),
+        // S3 says this of an object that is not there, to one who may
+        // not list the bucket.
+        Some(403) if anonymous => Ok(None),
+        Some(401 | 403) => Err(Error::AccessDenied(at.to_string())),
+        _ => {
+            let why = aws_sdk_s3::error::DisplayErrorContext(&error);
+            Err(Error::Io(io::Error::other(format!("{at}: {why}"))))
+        }
+    }
+}
+
+/// What a page of a listing that failed is: the `first`, or one after it.
+fn page_failed<E: std::error::Error + 'static>(
+    at: &str,
+    anonymous: bool,
+    first: bool,
+    error: SdkError<E>,
+) -> Result<()> {
+    if first {
+        // where there is no bucket there is nothing, and what is forbidden
+        // to a reader with no credentials is not there
+        return failed_at(at, anonymous, error).map(|_| ());
+    }
+    // A listing is whole or an error: what was gathered is not the list,
+    // whatever the page that is missing failed with.
+    match status(&error) {
+        Some(401 | 403) if !anonymous => Err(Error::AccessDenied(at.to_string())),
+        _ => {
+            let why = aws_sdk_s3::error::DisplayErrorContext(&error);
+            Err(Error::Io(io::Error::other(format!(
+                "{at}: a part of the listing could not be read, after its beginning was: {why}"
+            ))))
+        }
+    }
+}
+
+/// What a write on a condition that failed is, of the object at `at` in
+/// `bucket`: that the condition did not hold, or an error.
+fn unwritten<E: ProvideErrorMetadata + std::error::Error + 'static>(
+    at: &str,
+    bucket: &str,
+    anonymous: bool,
+    when: &When,
+    error: SdkError<E>,
+) -> Result<Wrote> {
+    match status(&error) {
+        // The bucket is not there: S3 says so by name. And where the
+        // condition is that there is no object, there is none to be gone:
+        // what is not found is the bucket. Nothing will make that condition
+        // hold, and it is not said to be one that did not.
+        Some(404) if error.code() == Some("NoSuchBucket") || *when == When::Absent => {
+            Err(Error::Io(io::Error::other(format!(
+                "{at}: the bucket does not exist: s3://{bucket}"
+            ))))
+        }
+        // The object has gone, under the condition that it is a version:
+        // 404. The condition did not hold: 412. Or another write of the
+        // object was under way, 409, which comes to the same.
+        Some(404 | 409 | 412) => Ok(Wrote::Conflict),
+        _ => {
+            let why = aws_sdk_s3::error::DisplayErrorContext(&error).to_string();
+            failed_at(at, anonymous, error)?;
+            Err(Error::Io(io::Error::other(format!("{at}: {why}"))))
+        }
+    }
+}
+
+/// The name of what says that the machine has credentials, in what `var`
+/// gives of its environment, if anything does.
+fn configured(var: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    [
+        "AWS_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    ]
+    .into_iter()
+    .find(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// What a read of the object at `at` that failed part of the way is, after
+/// `written` bytes of it were written.
+fn body_failed(at: &str, written: u64, why: &dyn fmt::Display) -> Error {
+    read_failed(at, written, why)
 }
 
 /// What is said of an object besides, as S3 takes it: each name is sent as
@@ -585,7 +736,10 @@ impl Store for S3Store {
         let size = std::fs::metadata(from).map_err(io_at(from))?.len();
         self.runtime.block_on(async {
             if size > MULTIPART_OVER {
-                return self.write_parts(key, from, size, meta).await;
+                return self
+                    .write_parts(key, from, size, meta, None)
+                    .await
+                    .map(|_| ());
             }
             let body = ByteStream::from_path(from)
                 .await
@@ -621,7 +775,13 @@ impl Store for S3Store {
         if matches!(when, When::Is(tag) if !tag.is_entity_tag()) {
             return Ok(Wrote::Conflict);
         }
+        let size = std::fs::metadata(from).map_err(io_at(from))?.len();
         self.runtime.block_on(async {
+            // an object that is written in parts is held to the condition
+            // as one that is written in one request is
+            if size > MULTIPART_OVER {
+                return self.write_parts(key, from, size, meta, Some(when)).await;
+            }
             let body = ByteStream::from_path(from)
                 .await
                 .map_err(|error| io_at(from)(io::Error::other(error.to_string())))?;
@@ -640,16 +800,7 @@ impl Store for S3Store {
             };
             match request.send().await {
                 Ok(_) => Ok(Wrote::Written),
-                // The condition did not hold: 412. Or another write of the
-                // object was under way, 409, which comes to the same.
-                // Under `When::Is`, an object that has gone is 404.
-                Err(error) if matches!(status(&error), Some(404 | 409 | 412)) => {
-                    Ok(Wrote::Conflict)
-                }
-                Err(error) => {
-                    self.failed(key, error)?;
-                    Ok(Wrote::Conflict)
-                }
+                Err(error) => unwritten(&self.at(key), &self.bucket, self.anonymous, when, error),
             }
         })
     }
@@ -721,6 +872,7 @@ impl Store for S3Store {
         self.runtime.block_on(async {
             let mut objects = Vec::new();
             let mut next: Option<String> = None;
+            let mut first = true;
             loop {
                 let request = self
                     .client
@@ -731,10 +883,11 @@ impl Store for S3Store {
                 let page = match request.send().await {
                     Ok(page) => page,
                     Err(error) => {
-                        self.failed(prefix, error)?;
+                        page_failed(&self.at(prefix), self.anonymous, first, error)?;
                         return Ok(objects);
                     }
                 };
+                first = false;
                 for object in page.contents() {
                     // what the bucket has under a name that is no key is no
                     // object of the store
@@ -768,7 +921,169 @@ impl Store for S3Store {
 
 #[cfg(test)]
 mod tests {
-    use super::{S3Credentials, S3Store, encoded};
+    use super::{S3Credentials, S3Store, body_failed, configured, encoded, page_failed, unwritten};
+    use aws_sdk_s3::{
+        config::http::HttpResponse,
+        error::{ErrorMetadata, SdkError},
+        operation::{list_objects_v2::ListObjectsV2Error, put_object::PutObjectError},
+        primitives::SdkBody,
+    };
+
+    /// What S3 answers a write with, as the client has it: a status, and
+    /// the code S3 names what is wrong by.
+    fn put_answered(status: u16, code: &str) -> SdkError<PutObjectError> {
+        let named = ErrorMetadata::builder()
+            .code(code)
+            .message("refused")
+            .build();
+        SdkError::service_error(
+            PutObjectError::generic(named),
+            HttpResponse::new(status.try_into().unwrap(), SdkBody::empty()),
+        )
+    }
+
+    fn page_answered(status: u16, code: &str) -> SdkError<ListObjectsV2Error> {
+        let named = ErrorMetadata::builder()
+            .code(code)
+            .message("refused")
+            .build();
+        SdkError::service_error(
+            ListObjectsV2Error::generic(named),
+            HttpResponse::new(status.try_into().unwrap(), SdkBody::empty()),
+        )
+    }
+
+    /// A listing is whole or an error: a page after the first that fails is
+    /// an error, whatever it failed with, and is not the end of the list.
+    #[test]
+    fn a_page_after_the_first_that_fails_is_an_error() {
+        let at = "s3://bucket/a/";
+        // the first page: a bucket that is not there has nothing, and what
+        // is forbidden to a reader with no credentials is not there
+        page_failed(at, false, true, page_answered(404, "NoSuchBucket")).unwrap();
+        page_failed(at, true, true, page_answered(403, "AccessDenied")).unwrap();
+        let error = page_failed(at, false, true, page_answered(403, "AccessDenied")).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+        // a later page
+        for (anonymous, status, code) in [
+            (false, 404, "NoSuchBucket"),
+            (true, 404, "NoSuchBucket"),
+            (true, 403, "AccessDenied"),
+            (true, 500, "InternalError"),
+        ] {
+            let error = page_failed(at, anonymous, false, page_answered(status, code)).unwrap_err();
+            assert_eq!(error.code(), "io", "{status} {code}");
+            assert!(error.to_string().contains(at), "{error}");
+            assert!(error.to_string().contains("part of the listing"), "{error}");
+        }
+        let error = page_failed(at, false, false, page_answered(403, "AccessDenied")).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+    }
+
+    /// A bucket that is gone is an error that names it, and is not a
+    /// condition that did not hold: nothing will make it hold.
+    #[test]
+    fn a_write_on_a_condition_to_a_bucket_that_is_gone_is_an_error() {
+        use crate::{Tag, When, Wrote};
+        let at = "s3://gone/a/one";
+        let is = When::Is(Tag("\"abc\"".to_string()));
+        for when in [When::Absent, is.clone()] {
+            let error =
+                unwritten(at, "gone", false, &when, put_answered(404, "NoSuchBucket")).unwrap_err();
+            assert_eq!(error.code(), "io", "{when:?}");
+            assert!(error.to_string().contains("s3://gone"), "{error}");
+            assert!(
+                error.to_string().contains("bucket does not exist"),
+                "{error}"
+            );
+        }
+        // there is no object to be gone where the condition is that there
+        // is none: a 404 is of the bucket
+        let error = unwritten(
+            at,
+            "gone",
+            false,
+            &When::Absent,
+            put_answered(404, "NotFound"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "io");
+        // the object's own: gone, another version, or written meanwhile
+        assert_eq!(
+            unwritten(at, "b", false, &is, put_answered(404, "NoSuchKey")).unwrap(),
+            Wrote::Conflict
+        );
+        for when in [When::Absent, is.clone()] {
+            for (status, code) in [
+                (412, "PreconditionFailed"),
+                (409, "ConditionalRequestConflict"),
+            ] {
+                assert_eq!(
+                    unwritten(at, "b", false, &when, put_answered(status, code)).unwrap(),
+                    Wrote::Conflict,
+                    "{when:?} {status}"
+                );
+            }
+        }
+        let error = unwritten(at, "b", false, &is, put_answered(403, "AccessDenied")).unwrap_err();
+        assert_eq!(error.code(), "access-denied");
+        let error = unwritten(at, "b", false, &is, put_answered(500, "InternalError")).unwrap_err();
+        assert_eq!(error.code(), "io");
+    }
+
+    /// What says that a machine has credentials: they are then had, or it
+    /// is an error, and the store is not read as anybody may read it.
+    #[test]
+    fn credentials_that_are_named_are_not_none() {
+        let with = |set: &[(&str, &str)]| {
+            let set: Vec<(String, String)> = set
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            configured(&move |name: &str| {
+                set.iter()
+                    .find(|(named, _)| named == name)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        assert_eq!(with(&[]), None);
+        // what says where things are, and not who asks
+        assert_eq!(
+            with(&[
+                ("AWS_REGION", "us-west-2"),
+                ("AWS_CONFIG_FILE", "/dev/null"),
+                ("AWS_SHARED_CREDENTIALS_FILE", "/dev/null"),
+                ("AWS_EC2_METADATA_DISABLED", "true"),
+                ("AWS_PROFILE", ""),
+            ]),
+            None
+        );
+        for name in [
+            "AWS_PROFILE",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_WEB_IDENTITY_TOKEN_FILE",
+            "AWS_ROLE_ARN",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        ] {
+            assert_eq!(with(&[(name, "x")]), Some(name));
+        }
+    }
+
+    /// A read that fails part of the way says what it was reading, and how
+    /// much of it had been written.
+    #[test]
+    fn a_read_that_fails_part_of_the_way_says_where_it_was() {
+        let error = body_failed("s3://bucket/a/one", 4096, &"connection reset");
+        assert_eq!(error.code(), "io");
+        let said = error.to_string();
+        assert!(said.contains("s3://bucket/a/one"), "{said}");
+        assert!(said.contains("4096 bytes"), "{said}");
+        assert!(said.contains("connection reset"), "{said}");
+    }
+
     use crate::{Meta, ObjectKey, Source, Store, When, Wrote};
 
     #[test]
@@ -828,6 +1143,76 @@ mod tests {
         );
         store.delete(&k("a/big")).unwrap();
         store.delete(&k("b/copy")).unwrap();
+    }
+
+    /// S3 holds an object that is written in parts to the condition it is
+    /// written on, when the parts are made one: what did not hold by then is
+    /// a conflict, and the parts are not left behind.
+    ///
+    ///     OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --lib -- --ignored s3::
+    #[test]
+    #[ignore = "reaches S3"]
+    fn an_object_in_parts_is_written_on_a_condition() {
+        use crate::{Got, Tag};
+        let store = store("parts-if");
+        let k = |text: &str| ObjectKey::new(text).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let none = Meta::none();
+        // the parts are sent whatever the object is by now, as they are
+        // where it changes while they are sent
+        let send = |key: &str, from: &std::path::Path, when: When| {
+            let size = std::fs::metadata(from).unwrap().len();
+            store
+                .runtime
+                .block_on(store.send_parts(&k(key), from, size, &none, Some(&when)))
+                .unwrap()
+        };
+        let read = |key: &str| {
+            let mut out = Vec::new();
+            let got = store.read_versioned(&k(key), None, &mut out).unwrap();
+            (got, out)
+        };
+
+        assert_eq!(send("a/one", &first, When::Absent), Wrote::Written);
+        assert_eq!(send("a/one", &second, When::Absent), Wrote::Conflict);
+        let (Got::Found(Some(tag)), contents) = read("a/one") else {
+            panic!()
+        };
+        assert_eq!(contents, b"first");
+        let stale = Tag("\"00000000000000000000000000000000\"".to_string());
+        assert_eq!(
+            send("a/one", &second, When::Is(stale.clone())),
+            Wrote::Conflict
+        );
+        assert_eq!(read("a/one").1, b"first");
+        assert_eq!(
+            send("a/one", &second, When::Is(tag.clone())),
+            Wrote::Written
+        );
+        assert_eq!(read("a/one").1, b"second");
+        assert_eq!(send("a/one", &first, When::Is(tag)), Wrote::Conflict);
+        // an object that has gone is not written on the condition that it
+        // is a version
+        assert_eq!(send("a/gone", &first, When::Is(stale)), Wrote::Conflict);
+        assert_eq!(store.size(&k("a/gone")).unwrap(), crate::Size::Missing);
+
+        // nothing that was sent and not made an object is left to be paid for
+        let left = store.runtime.block_on(async {
+            store
+                .client
+                .list_multipart_uploads()
+                .bucket(&store.bucket)
+                .prefix(&store.prefix)
+                .send()
+                .await
+                .unwrap()
+        });
+        assert!(left.uploads().is_empty(), "{:?}", left.uploads());
+        store.delete(&k("a/one")).unwrap();
+        assert!(store.list(&crate::Prefix::all()).unwrap().is_empty());
     }
 
     /// A store at a path of this test's own under the one that was given.

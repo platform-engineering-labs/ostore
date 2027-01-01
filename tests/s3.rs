@@ -445,6 +445,63 @@ fn a_store_in_a_bucket() {
     let (there, rest) = from("a/big", (69 << 20) + 5);
     assert!(there && rest == big[(69 << 20) + 5..]);
 
+    // an object that is written in parts is written on a condition as any
+    // other is
+    assert_eq!(
+        store
+            .write_if(&k("a/big"), &file("big", &big), &When::Absent, &none)
+            .unwrap(),
+        Wrote::Conflict
+    );
+    assert_eq!(
+        store
+            .write_if(&k("c/big"), &file("big", &big), &When::Absent, &text)
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(
+        store.size(&k("c/big")).unwrap(),
+        Size::Known(big.len() as u64)
+    );
+    assert_eq!(
+        store.media_type(&k("c/big")).unwrap().as_deref(),
+        Some("text/plain")
+    );
+    let Got::Found(Some(big_tag)) = store
+        .read_versioned(&k("c/big"), None, &mut std::io::sink())
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        store
+            .write_if(
+                &k("c/big"),
+                &file("big", &big),
+                &When::Is(Tag("\"00000000000000000000000000000000-3\"".to_string())),
+                &none
+            )
+            .unwrap(),
+        Wrote::Conflict
+    );
+    std::fs::write(dir.path().join("bigger"), [&big[..], b"more"].concat()).unwrap();
+    assert_eq!(
+        store
+            .write_if(
+                &k("c/big"),
+                &dir.path().join("bigger"),
+                &When::Is(big_tag),
+                &none
+            )
+            .unwrap(),
+        Wrote::Written
+    );
+    assert_eq!(
+        store.size(&k("c/big")).unwrap(),
+        Size::Known(big.len() as u64 + 4)
+    );
+    store.delete(&k("c/big")).unwrap();
+
     let listed: Vec<(String, u64)> = store
         .list(&p(""))
         .unwrap()
@@ -647,4 +704,26 @@ fn a_tag_the_bucket_could_not_have_given_is_one_the_object_is_not() {
     }
     assert_eq!(store.size(&k("a/none")).unwrap(), Size::Missing);
     empty(&store);
+}
+
+/// Credentials that the machine says it has, and that cannot be loaded, are
+/// an error: the store is not read as anybody may read it. Run with a
+/// profile named that is not there:
+///
+///     AWS_PROFILE=ostore-no-such-profile AWS_CONFIG_FILE=/dev/null \
+///     AWS_SHARED_CREDENTIALS_FILE=/dev/null AWS_EC2_METADATA_DISABLED=true \
+///     OSTORE_S3_UNLOADABLE=1 \
+///     OSTORE_S3_TEST=s3://bucket/path cargo test --features s3 --test s3 -- --ignored cannot_be_loaded
+#[test]
+#[ignore = "reaches S3"]
+fn credentials_that_are_named_and_cannot_be_loaded_are_an_error() {
+    if std::env::var("OSTORE_S3_UNLOADABLE").is_err() {
+        return;
+    }
+    let error = S3Store::new(&url("unloadable"), S3Credentials::Ambient)
+        .expect_err("the store is read as anybody may read it");
+    assert_eq!(error.code(), "access-denied", "{error}");
+    assert!(error.to_string().contains("AWS_PROFILE"), "{error}");
+    let error = ostore::open(&url("unloadable")).err().unwrap();
+    assert_eq!(error.code(), "access-denied", "{error}");
 }

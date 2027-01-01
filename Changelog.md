@@ -3,6 +3,29 @@
 Notable changes to ostore, newest first. Versions follow [semantic versioning](https://semver.org); while
 the version is 0.x, a minor release may change the API.
 
+## Unreleased
+
+- **Credentials that are configured and cannot be got are an error,** `access-denied`, when a
+  store is made, and the store is not read as anybody may read it. In S3 that is a profile or
+  keys that the environment names and that cannot be loaded; in Cloud Storage and Blob Storage,
+  a metadata service that answers that it cannot say now. A machine with none at all reads as
+  anybody may, as before, and does not wait longer for it.
+- **A listing is whole or an error.** A page after the first that cannot be had is an error in
+  S3, Cloud Storage and Blob Storage, and is no longer the end of the list.
+- **A bucket that is gone is not a conflict.** A write on a condition to a bucket or a
+  container that is not there is `io`, where the store's answer tells that apart: S3's
+  `NoSuchBucket`, Blob Storage's `ContainerNotFound`, and any "not found" on the condition
+  that there is no object.
+- **In S3, an object larger than 64 MiB is written on a condition,** in parts, with the
+  condition said when the parts are made one. It was sent in one request before, and failed
+  above what one request takes.
+- **A read that fails part of the way says what it was reading,** and how many bytes had been
+  written, in every store.
+- **Credentials that fail while a store in Blob Storage or Cloud Storage is used** are
+  `access-denied` with why, and not with the address alone.
+- **Stated as limits:** S3 is AWS's commercial partition, and Blob Storage is Azure's public
+  cloud.
+
 ## v0.1.0 - 2026-12-31
 
 The first release.

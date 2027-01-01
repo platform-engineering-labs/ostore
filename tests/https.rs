@@ -44,6 +44,8 @@ struct Rules {
     /// Answer every request for an object as if it had not changed, whether
     /// or not the request said which version is known.
     unchanged_always: bool,
+    /// Send half of an object and no more, and close.
+    cut_short: bool,
 }
 
 /// What a request said.
@@ -162,6 +164,12 @@ fn answer(stream: TcpStream, store: &MemoryStore, rules: &Rules) {
             }
             head.extend_from_slice(b"\r\n");
             stream.write_all(&head).unwrap();
+            if method != "HEAD" && rules.cut_short && status.starts_with('2') {
+                stream.write_all(&body[..body.len() / 2]).unwrap();
+                stream.flush().unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
             if method != "HEAD" {
                 stream.write_all(body).unwrap();
             }
@@ -1248,6 +1256,65 @@ fn unchanged_is_an_answer_to_a_version_that_was_said() {
         Got::Unchanged
     );
     assert!(out.is_empty());
+}
+
+/// A writer that takes so many bytes and no more.
+struct Full(usize);
+
+impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self.0.checked_sub(bytes.len()) {
+            Some(left) => {
+                self.0 = left;
+                Ok(bytes.len())
+            }
+            None => Err(std::io::Error::other("the disk is full")),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A read that fails part of the way says what it was reading, and how
+/// much of it had been written: whether it is the server that stopped, or
+/// whoever reads that took no more.
+#[test]
+fn a_read_that_fails_part_of_the_way_says_where_it_was() {
+    let big = vec![7u8; 100_000];
+    let store = store_with(&[("a/big", &big)]);
+    let rules = Rules {
+        cut_short: true,
+        ..Rules::default()
+    };
+    let root = serve(store.clone(), rules);
+    let source = HttpSource::new(&root, HttpAuth::None).unwrap();
+    let at = format!("{root}/a/big");
+    let mut out = Vec::new();
+    let error = source.read(&k("a/big"), &mut out).unwrap_err();
+    assert_eq!(error.code(), "io");
+    let said = error.to_string();
+    assert!(said.contains(&at), "{said}");
+    assert_eq!(out.len(), 50_000);
+    assert!(said.contains("50000 bytes"), "{said}");
+    // so does a read of an object with its version, and of a part of it
+    let mut out = Vec::new();
+    let error = source
+        .read_versioned(&k("a/big"), None, &mut out)
+        .unwrap_err();
+    assert!(error.to_string().contains(&at), "{error}");
+    let mut out = Vec::new();
+    let error = source.read_from(&k("a/big"), 10, &mut out).unwrap_err();
+    assert!(error.to_string().contains(&at), "{error}");
+
+    // whoever reads takes no more
+    let source = HttpSource::new(&serve(store, Rules::default()), HttpAuth::None).unwrap();
+    let error = source.read(&k("a/big"), &mut Full(30_000)).unwrap_err();
+    assert_eq!(error.code(), "io");
+    let said = error.to_string();
+    assert!(said.contains("/objects/a/a/big"), "{said}");
+    assert!(said.contains("the disk is full"), "{said}");
 }
 
 #[test]

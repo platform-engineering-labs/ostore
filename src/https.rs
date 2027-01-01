@@ -7,7 +7,10 @@
 use crate::key::ObjectKey;
 use crate::location;
 use crate::store::{Got, Size, Source, Tag};
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    error::{not_taken, read_failed},
+};
 use std::{
     collections::BTreeMap,
     fmt, io,
@@ -434,8 +437,15 @@ impl HttpSource {
         }
     }
 
-    /// Write what `response` holds to `to`, but for its first `skip` bytes.
-    fn copy(response: Response<ureq::Body>, skip: u64, to: &mut dyn io::Write) -> Result<()> {
+    /// Write what `response` holds of the object at `at` to `to`, but for
+    /// its first `skip` bytes. A read that stops part of the way says what
+    /// it was reading, and how much of it had been written.
+    fn copy(
+        at: &str,
+        response: Response<ureq::Body>,
+        skip: u64,
+        to: &mut dyn io::Write,
+    ) -> Result<()> {
         // an object is as large as it is: nothing here says how large
         let mut body = response
             .into_body()
@@ -443,10 +453,22 @@ impl HttpSource {
             .limit(u64::MAX)
             .reader();
         if skip > 0 {
-            io::copy(&mut io::Read::take(&mut body, skip), &mut io::sink())?;
+            io::copy(&mut io::Read::take(&mut body, skip), &mut io::sink())
+                .map_err(|error| read_failed(at, 0, &error))?;
         }
-        io::copy(&mut body, to)?;
-        Ok(())
+        let mut written = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = match io::Read::read(&mut body, &mut buffer) {
+                Ok(0) => return Ok(()),
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(read_failed(at, written, &error)),
+            };
+            to.write_all(&buffer[..read])
+                .map_err(|error| not_taken(at, written, error))?;
+            written += read as u64;
+        }
     }
 
     /// Where the part of an object that `response` holds begins, as its
@@ -465,7 +487,7 @@ impl HttpSource {
 impl Source for HttpSource {
     fn read(&self, key: &ObjectKey, to: &mut dyn io::Write) -> Result<bool> {
         match self.ask(false, key, None, None)? {
-            Some(response) => HttpSource::copy(response, 0, to).map(|()| true),
+            Some(response) => HttpSource::copy(&self.url(key), response, 0, to).map(|()| true),
             None => Ok(false),
         }
     }
@@ -483,7 +505,7 @@ impl Source for HttpSource {
             StatusCode::RANGE_NOT_SATISFIABLE => Ok(true),
             StatusCode::PARTIAL_CONTENT => match HttpSource::begins(&response) {
                 Some(begins) if begins == offset => {
-                    HttpSource::copy(response, 0, to).map(|()| true)
+                    HttpSource::copy(&self.url(key), response, 0, to).map(|()| true)
                 }
                 // a part that is not the one that was asked for is not
                 // written as if it were
@@ -495,7 +517,7 @@ impl Source for HttpSource {
             },
             // A server that does not give parts of an object gives all of
             // it, and what is before the offset is read and left out.
-            _ => HttpSource::copy(response, offset, to).map(|()| true),
+            _ => HttpSource::copy(&self.url(key), response, offset, to).map(|()| true),
         }
     }
 
@@ -521,7 +543,7 @@ impl Source for HttpSource {
             // what is not written as an entity tag is tells no version from
             // the next, and is none
             .filter(Tag::is_entity_tag);
-        HttpSource::copy(response, 0, to)?;
+        HttpSource::copy(&self.url(key), response, 0, to)?;
         Ok(Got::Found(tag))
     }
 
